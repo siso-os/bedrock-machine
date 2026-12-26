@@ -1,30 +1,27 @@
-# Bedrock Machine: working in this repository
+<!-- Generated from docs/agents.in.md. Edit that template and run python3 -B bin/emit-site-facts.py. -->
+# Bedrock Machine
 
-It keeps a machine's disk and memory healthy and installs signed releases on it. Client machines run it with no coding agent installed.
+This machine kernel guards disk and memory, reports health, installs signed releases and verifies PostgreSQL recovery. Client machines run it without a coding agent.
 
-## Where things go
+Tracked inventory · 9 bin commands · 794 tests · 26 planted faults
 
-`core/` → `ops/` → `bin/`, and `tests/` over all of them. [layers.json](layers.json) says what each folder may use.
+## Where to work
 
-- Disk, memory and release code goes in `core/`. It uses only the Python standard library.
-- A tool for one host task goes in `ops/`, with a small command for it in `bin/`.
-- Retired code goes in `_archive/`. Nothing may use it.
+- Follow the import rules in `layers.json`. Put standard-library Python in `core/`, host tasks in `ops/` and small command entry points in `bin/`. Nothing may use `_archive/`.
+- Start with `docs/ARCHITECTURE.md`. See `docs/RELEASE-RECEIVER.md` for signed installs and `docs/POSTGRESQL.md` for recovery proofs and code switches.
+- Keep coding-agent names, code and dependencies out of all three shipped folders. Keep private addresses, home paths, credentials and personal or client names out of every file, including tests.
+- Show the plan before deletion and require `--apply`. If rollback safety is uncertain, stop for a person. Test new safety rules with planted faults.
+- Pin copied or adapted sources in `SOURCES.json` with the full upstream commit.
 
-## Before you push
+## Before pushing
 
-```bash
-python3 tests/run.py            # everything, side by side. A skip counts as a failure
-python3 tests/run.py receiver   # only files with that word in their name
-bin/emit-site-facts.py          # after any change to code or tests
-gitleaks dir .
+Use Python 3.12+, a C compiler, Git 2.54+ for checkout hooks and PostgreSQL 16+ tools on PATH. On Linux, see the README for the Btrfs and restic setup. A skip fails the suite. Use `tests/only_on.py` for OS-specific cases.
+
+```sh
+python3 -B tests/run.py boundary
+TZ=UTC python3 -B tests/run.py
+python3 -B bin/emit-site-facts.py --check
+gitleaks git --redact --no-banner .
 ```
 
-## Rules
-
-1. No coding-agent code, name or folder in `core/`, `ops/` or `bin/`.
-2. No private address, home folder, person or client name in any file, tests included. A path or a limit of one machine is a setting.
-3. A command that deletes shows its plan first and changes something only with `--apply`.
-4. When the receiver cannot prove that going back is safe, it stops for a person. Never turn that into a guess.
-5. A new safety rule comes with a planted bug in [tests/test_planted_bugs.py](tests/test_planted_bugs.py).
-6. Code from elsewhere gets an entry in [SOURCES.json](SOURCES.json) with its full commit.
-7. A test for one operating system is marked with [tests/only_on.py](tests/only_on.py). A missing tool is no reason to skip.
+Stage new inputs before rendering. Run `python3 -B bin/emit-site-facts.py` to refresh `ECOSYSTEM.json`, `site-facts.json` and this page. Use `--native` to print native facts. The check reads the pinned receipt without timing anything. Use `--measure-timings` only for an intentional sandbox measurement after changing the timed code or workload.
