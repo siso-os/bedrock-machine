@@ -393,6 +393,51 @@ def _read_state(install_root: pathlib.Path) -> dict[str, Any]:
         return {}
 
 
+def _journal_highest_sequence(install_root: pathlib.Path) -> int:
+    """Return the highest sequence ever recorded in journal.jsonl (tolerates torn lines)."""
+    journal_path = install_root / "journal.jsonl"
+    if not journal_path.is_file():
+        return 0
+    highest = 0
+    try:
+        raw_lines = journal_path.read_bytes().splitlines()
+    except OSError:
+        return 0
+    for line in raw_lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        for key in ("sequence", "failed_sequence", "highest_sequence"):
+            val = entry.get(key)
+            if type(val) is int and val >= 0:
+                highest = max(highest, val)
+    return highest
+
+
+def _quarantine_highest_sequence(install_root: pathlib.Path) -> int:
+    """Return the highest sequence recorded across quarantined release receipts."""
+    q_root = install_root / "quarantine"
+    if not q_root.is_dir():
+        return 0
+    highest = 0
+    for entry in q_root.iterdir():
+        meta_path = entry / ".quarantine.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            seq = data.get("sequence")
+            if type(seq) is int and seq >= 0:
+                highest = max(highest, seq)
+    return highest
+
+
 def _read_release_meta(install_root: pathlib.Path, version: str | None) -> dict[str, Any]:
     if not version:
         return {}
@@ -425,9 +470,13 @@ def probe_host(install_root: pathlib.Path) -> dict[str, Any]:
     for candidate in (active_meta.get("sequence"), state.get("active_sequence")):
         if type(candidate) is int and candidate >= 0:
             existing_sequence = max(existing_sequence, candidate)
-    highest_sequence = existing_sequence
-    if type(state.get("highest_sequence")) is int and state["highest_sequence"] >= 0:
-        highest_sequence = max(highest_sequence, state["highest_sequence"])
+    state_highest = state.get("highest_sequence")
+    highest_sequence = max(
+        existing_sequence,
+        state_highest if type(state_highest) is int and state_highest >= 0 else 0,
+        _journal_highest_sequence(root),
+        _quarantine_highest_sequence(root),
+    )
 
     pending_path = root / "PENDING"
     pending_data: dict[str, Any] | None = None
@@ -452,7 +501,9 @@ def probe_host(install_root: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def _quarantine_release(install_root: pathlib.Path, version: str, reason: str) -> str | None:
+def _quarantine_release(
+    install_root: pathlib.Path, version: str, reason: str, sequence: int | None = None
+) -> str | None:
     rel_dir = install_root / "releases" / version
     if not rel_dir.exists():
         return None
@@ -465,10 +516,10 @@ def _quarantine_release(install_root: pathlib.Path, version: str, reason: str) -
         dest = q_root / f"{version}-{stamp}-{suffix}"
         suffix += 1
     os.replace(rel_dir, dest)
-    _atomic_write_json(
-        dest / ".quarantine.json",
-        {"version": version, "reason": reason, "quarantined_at": iso_utc()},
-    )
+    payload: dict[str, Any] = {"version": version, "reason": reason, "quarantined_at": iso_utc()}
+    if type(sequence) is int and sequence >= 0:
+        payload["sequence"] = sequence
+    _atomic_write_json(dest / ".quarantine.json", payload)
     return f"quarantine/{dest.name}"
 
 
@@ -511,17 +562,35 @@ def recover_pending_sentinel(install_root: pathlib.Path, host: dict[str, Any]) -
             prev_link.unlink()
         prior_prev_version = None
 
+    pending_seq = pending_info.get("target_sequence")
+    failed_sequence = pending_seq if type(pending_seq) is int and pending_seq >= 0 else 0
+    failed_meta = _read_release_meta(root, failed_version) if failed_version else {}
+    if type(failed_meta.get("sequence")) is int and failed_meta["sequence"] >= 0:
+        failed_sequence = max(failed_sequence, failed_meta["sequence"])
+
     quarantined_rel: str | None = None
     if failed_version and failed_version != restored_version:
-        quarantined_rel = _quarantine_release(root, failed_version, "interrupted_activation_pending_sentinel")
+        quarantined_rel = _quarantine_release(
+            root,
+            failed_version,
+            "interrupted_activation_pending_sentinel",
+            sequence=failed_sequence if failed_sequence > 0 else None,
+        )
 
     prev_state = _read_state(root)
+    prev_state_highest = prev_state.get("highest_sequence")
+    burned_highest = max(
+        host.get("highest_sequence", 0),
+        restored_sequence,
+        failed_sequence,
+        prev_state_highest if type(prev_state_highest) is int and prev_state_highest >= 0 else 0,
+    )
     _atomic_write_json(
         root / "state.json",
         {
             "active_version": restored_version,
             "active_sequence": restored_sequence,
-            "highest_sequence": restored_sequence,
+            "highest_sequence": burned_highest,  # monotonic: interrupted activation burns its sequence
             "previous_version": prior_prev_version,
             "profile": prev_state.get("profile"),
             "updated_at": iso_utc(),
@@ -535,6 +604,8 @@ def recover_pending_sentinel(install_root: pathlib.Path, host: dict[str, Any]) -
         "pending_recovery",
         {
             "failed_version": failed_version,
+            "failed_sequence": failed_sequence,
+            "highest_sequence": burned_highest,
             "restored_version": restored_version,
             "quarantined_path": quarantined_rel,
             "reason": "interrupted_activation_pending_sentinel",
@@ -593,13 +664,22 @@ def perform_manual_rollback(install_root: pathlib.Path, host: dict[str, Any], dr
 
     restored_meta = _read_release_meta(root, prev_version)
     restored_seq = restored_meta.get("sequence") if type(restored_meta.get("sequence")) is int else 0
+    cur_meta = _read_release_meta(root, cur_version)
+    cur_seq = cur_meta.get("sequence") if type(cur_meta.get("sequence")) is int and cur_meta["sequence"] >= 0 else 0
     prev_state = _read_state(root)
+    prev_state_highest = prev_state.get("highest_sequence")
+    burned_highest = max(
+        host.get("highest_sequence", 0),
+        restored_seq,
+        cur_seq,
+        prev_state_highest if type(prev_state_highest) is int and prev_state_highest >= 0 else 0,
+    )
     _atomic_write_json(
         root / "state.json",
         {
             "active_version": prev_version,
             "active_sequence": restored_seq,
-            "highest_sequence": restored_seq,
+            "highest_sequence": burned_highest,  # monotonic: manual rollback never frees a sequence
             "previous_version": None,
             "profile": prev_state.get("profile"),
             "updated_at": iso_utc(),
@@ -608,7 +688,12 @@ def perform_manual_rollback(install_root: pathlib.Path, host: dict[str, Any], dr
     _append_journal(
         root,
         "rollback_manual",
-        {"from_version": cur_version, "restored_version": prev_version, "restored_sequence": restored_seq},
+        {
+            "from_version": cur_version,
+            "restored_version": prev_version,
+            "restored_sequence": restored_seq,
+            "highest_sequence": burned_highest,
+        },
     )
     return 0, {
         "ok": True,
@@ -951,7 +1036,21 @@ def enroll_release(
             "host": {k: v for k, v in host.items() if k != "pending_data"},
         }
 
-    # 9. Stage release immutably into releases/.staging-<version>-<pid> and re-verify hashes.
+    # 9. Burn the sequence number monotonically before staging, then stage immutably and re-verify hashes.
+    burned_highest = max(floor_sequence, sequence)
+    pre_state = _read_state(root)
+    _atomic_write_json(
+        root / "state.json",
+        {
+            "active_version": host["existing_version"],
+            "active_sequence": host["existing_sequence"],
+            "highest_sequence": burned_highest,
+            "previous_version": host["previous_version"],
+            "profile": pre_state.get("profile") or manifest_profile,
+            "updated_at": iso_utc(),
+        },
+    )
+
     releases_dir = root / "releases"
     releases_dir.mkdir(parents=True, exist_ok=True)
     staging_dir = releases_dir / f".staging-{version}-{os.getpid()}"
@@ -986,6 +1085,16 @@ def enroll_release(
         os.replace(staging_dir, final_release_dir)
     except Exception as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
+        _append_journal(
+            root,
+            "staging_failed",
+            {
+                "failed_version": version,
+                "failed_sequence": sequence,
+                "highest_sequence": burned_highest,
+                "detail": str(exc),
+            },
+        )
         return 1, {"ok": False, "error": "staging_failed", "detail": str(exc)}
 
     # 10. Write PENDING sentinel and atomically swap A/B symlinks.
@@ -1083,13 +1192,13 @@ def enroll_release(
             prev_link.unlink()
         restored_previous = None
 
-    quarantined_rel = _quarantine_release(root, version, "health_check_failed")
+    quarantined_rel = _quarantine_release(root, version, "health_check_failed", sequence=sequence)
     _atomic_write_json(
         root / "state.json",
         {
             "active_version": restored_version,
             "active_sequence": previous_sequence if restored_version else 0,
-            "highest_sequence": previous_sequence if restored_version else 0,
+            "highest_sequence": burned_highest,  # monotonic: failed release burns its sequence
             "previous_version": restored_previous,
             "profile": _read_state(root).get("profile") or manifest_profile,
             "updated_at": iso_utc(),
@@ -1104,6 +1213,7 @@ def enroll_release(
         {
             "failed_version": version,
             "failed_sequence": sequence,
+            "highest_sequence": burned_highest,
             "restored_version": restored_version,
             "quarantined_path": quarantined_rel,
             "health_error": health_result.get("error"),

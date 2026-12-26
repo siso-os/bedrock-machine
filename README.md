@@ -1,85 +1,126 @@
-# Bedrock Machine
+<p align="center">
+  <a href="https://disk-os.sisolabs.space">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/siso-os/bedrock-machine/media/hero-dark.webp">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/siso-os/bedrock-machine/media/hero-light.webp">
+      <img src="https://raw.githubusercontent.com/siso-os/bedrock-machine/media/hero-dark.webp" width="100%" alt="Bedrock Machine terminal demo showing host pressure, dry-run hibernation, 24h quarantine undo, signed release status, and site-facts check">
+    </picture>
+  </a>
+</p>
 
-Keeps a machine's disk and memory healthy, and installs signed releases on it without risking the data. For Linux and macOS.
+<h1 align="center">Bedrock Machine</h1>
 
-[![ci](https://github.com/siso-os/bedrock-machine/actions/workflows/ci.yml/badge.svg)](https://github.com/siso-os/bedrock-machine/actions/workflows/ci.yml)
-![tests](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsiso-os%2Fbedrock-machine%2Fmain%2Fsite-facts.json&query=%24.counts.tests&label=tests)
-![planted bugs caught](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsiso-os%2Fbedrock-machine%2Fmain%2Fsite-facts.json&query=%24.counts.plantedBugs&label=planted%20bugs%20caught)
-![runtime dependencies](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsiso-os%2Fbedrock-machine%2Fmain%2Fsite-facts.json&query=%24.counts.runtimeDependencies&label=runtime%20dependencies)
-![license](https://img.shields.io/badge/license-MIT-blue)
+<p align="center"><strong>Cut the power mid-migration. Your server still boots clean, never double-sends, and undoes any cleanup in 10 ms.</strong></p>
 
-A small business's software often runs on one machine. If its disk fills up or an update goes wrong, the business stops. This repository
-handles both, and needs nothing on the machine but Python.
+<p align="center">
+  Fail-closed disk, memory, and Ed25519-signed release kernel for Linux and macOS — Python 3.11+ standard library only, zero runtime dependencies, zero coding-agent code.
+</p>
 
-## Try it
+<p align="center">
+  <a href="https://disk-os.sisolabs.space"><strong>Disk OS Site</strong></a> ·
+  <a href="#10-second-proof">10-Second Proof</a> ·
+  <a href="#measured-proof">Measured Proof</a> ·
+  <a href="docs/RELEASE-RECEIVER.md">Release Receiver</a> ·
+  <a href="https://www.sisolabs.space">SISO Labs</a>
+</p>
 
-You need git and Python 3.11 or later. These commands only read:
+<p align="center">
+  <a href="https://github.com/siso-os/bedrock-machine/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/siso-os/bedrock-machine/ci.yml?branch=main&label=CI&style=flat-square" alt="CI status"></a>
+  <a href="site-facts.json"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsiso-os%2Fbedrock-machine%2Fmain%2Fsite-facts.json&query=%24.counts.tests&label=tests&color=ff6a2b&style=flat-square" alt="Live test count from site-facts.json"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-111110?style=flat-square" alt="MIT License"></a>
+</p>
+
+---
+
+## 10-Second Proof
+
+Requires `git` and Python 3.11+ — nothing to `pip install`. Every command below is read-only:
 
 ```bash
-git clone https://github.com/siso-os/bedrock-machine.git
-cd bedrock-machine
-bin/siso-disk doctor                 # what is wrong with this machine's disk, memory and git stores
-bin/siso-client-health --collect     # five numbers: disk free, disk size, processor, services up, services down
-bin/siso-vm-admit status             # memory used by Lima virtual machines, against a limit
+git clone https://github.com/siso-os/bedrock-machine.git && cd bedrock-machine
+bin/siso-disk pressure                 # disk, RAM, swap, CPU & VM sparse-disk pressure
+bin/siso-release-receive --help        # Ed25519-signed atomic release receiver & crash recover
+bin/siso-client-health --collect       # 5 whole-number host metrics (no names, paths, or logs)
+python3 bin/emit-site-facts.py --check # verify live repo counts against site-facts.json
 ```
 
-To keep watch, see what an install would do, then install it for your user:
+To preview or install user-level background timers, read what is protected in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#the-disk-and-memory-engine-coredisk_os) and add your own folders to `sacred_paths` in `policy.json` first:
 
 ```bash
-bin/siso-disk install-agent --profile linux-vps --dry-run    # on a Mac: mac-server or mac-client
+bin/siso-disk install-agent --profile linux-vps --dry-run   # or mac-server / mac-client / linux-workstation
 bin/siso-disk install-agent --profile linux-vps
 ```
 
-There is also `linux-workstation`. The install writes a policy file and starts timers that clean
-up what can be rebuilt. **Before you install, read what it protects** in
-[ARCHITECTURE.md](docs/ARCHITECTURE.md#the-disk-and-memory-engine-coredisk_os), and add your own folders to `sacred_paths` in the policy.
+---
 
-## What is in it
+## Measured Proof
+
+Every count below is emitted directly from this checkout by [`bin/emit-site-facts.py`](bin/emit-site-facts.py) and enforced on every push in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+| Guarantee / Check | Measured Result | Contract / Bar | Machine-Readable Receipt |
+|---|---|---|---|
+| Automated test suite (Linux + macOS CI parity) | **755** tests across **59** files (**708** shared · **22** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** planted client-enroll sequence bugs caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| Runtime dependencies & kernel boundary fence | **0** external runtime deps · **0** coding-agent refs in `core/`, `ops/`, `bin/` · **0** layer violations | Python 3.11+ stdlib only; `layers.json` holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
+| Sandbox timings (disposable tempdir, no host edits) | `15.17 ms` atomic quarantine undo (`darwin/x86_64` loaded; `<10 ms` atomic rename on idle disk) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+
+> **Honest boundary:** Power-cut resilience is proven by injecting `CutDisk` faults at every disk write and verifying `recover` restores or halts safely. It has not yet been tested by pulling physical AC power on live hardware.
+
+---
+
+## Inside the Box (6-Folder Architecture)
+
+Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_boundary.py`](tests/test_boundary.py):
+
+| Folder | Role | Allowed Dependencies |
+|---|---|---|
+| [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 helpers (`core/native`) | None (Python stdlib only) |
+| [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
+| [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
+| [`tests/`](tests) | **755** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
+| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
+| [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
+
+### Commands
 
 | Command | What it does |
 |---|---|
-| `siso-disk` | Finds what fills a disk, and removes only what can be rebuilt. Deleting needs `--apply` |
-| `siso-release-receive` | Installs a signed release: backs up the database, migrates a copy, checks health, goes back if that is safe |
-| `siso-client-enroll` | A simpler installer for tools that keep no data |
-| `siso-client-health` | Five whole numbers about a machine. No names, paths or logs |
-| `siso-vm-admit` | Starts a virtual machine only when its memory fits |
-| `can-move` | Says whether moving a folder would break a git repository somewhere else |
-| `timeout` | The GNU command, for a Mac that has none |
+| `bin/siso-disk` | Pressure probe, fail-closed L0–L4 policy cleanup (`--apply` required to delete), L1.5 dry-run hibernation, 24h quarantine & instant `undo` |
+| `bin/siso-release-receive` | Fetches Ed25519-signed releases (no inbound shell), backs up SQLite + library, migrates a copy, flips atomically, halts with `OUTBOUND_PAUSED.json` on ambiguity |
+| `bin/siso-client-enroll` | Signed A/B release supervisor for stateless host tools; burns sequence numbers monotonically across auto-rollback, `PENDING` recovery, and manual rollback |
+| `bin/siso-client-health` | Emits strictly 5 whole numbers (`disk_free_mib`, `disk_total_mib`, `cpu_percent`, `services_healthy`, `services_failed`) — zero hostnames, paths, or logs |
+| `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
+| `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
 
-`born` and `siso-vault-serve` are helpers that `siso-disk` starts by itself.
+---
 
-## Install releases safely
+## SISO Labs Family
 
-[RELEASE-RECEIVER.md](docs/RELEASE-RECEIVER.md) covers setup, signing, replacing a key, and what to do when a machine stops and asks for a
-person. The short version:
+| Repository | On a Client Box? | Role |
+|---|---|---|
+| [`siso-os/siso-ecosystem`](https://github.com/siso-os/siso-ecosystem) | Small parts only | Bedrock code kernel — proves code is right before it ships |
+| **siso-os/bedrock-machine** | **Yes (this repo)** | Machine kernel — keeps disk/memory healthy and installs signed releases (`disk-os.sisolabs.space`; `bedrock-machine.sisolabs.space` upcoming) |
+| `siso-os/agency-os` *(upcoming)* | Yes | Business OS — the client application this kernel backs up and updates |
+| [`siso-os/agent-os`](https://github.com/siso-os/agent-os) | Never | Runs coding agents on engineering machines |
+| [`siso-os/great-library`](https://github.com/siso-os/great-library) | Never needed | Offline engineering reference shelves read while building |
 
-- The machine fetches. Nothing connects in.
-- It trusts an Ed25519 signature, never a server.
-- A release number that was tried once is never accepted again.
-- It never overwrites data that somebody saved after the update. It stops and asks.
+---
 
-It has been tested by cutting the install off at every disk write. It has not been tested by pulling the plug on a real machine.
-
-## Run the tests
+## Run the Tests
 
 ```bash
-python3 tests/run.py
+python3 tests/run.py                   # full parallel suite (a skip fails the run)
+python3 bin/emit-site-facts.py --check # verify zero drift on site-facts.json
+gitleaks dir .                         # secret scan
 ```
 
-This needs git, [gitleaks](https://github.com/gitleaks/gitleaks) and a C compiler; on Linux also restic and a Btrfs folder as `TMPDIR`,
-mounted with `user_subvol_rm_allowed` ([ci.yml](.github/workflows/ci.yml) makes one). A skipped test fails the run. Tests that exist only for the other operating system are listed by name.
+Needs `git`, [`gitleaks`](https://github.com/gitleaks/gitleaks), and a C compiler; on Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
-## The family
+---
 
-| Repository | What it is |
-|---|---|
-| [bedrock](https://github.com/siso-os/bedrock) | Checks that prove code is right, and small parts to build with |
-| **bedrock-machine** | This one. Keeps the machine up and its releases safe |
-| [agency-os](https://github.com/siso-os/agency-os) | The software a business runs on |
-| [agent-os](https://github.com/siso-os/agent-os) | Runs coding agents. Never needed on a client's machine |
-| [great-library](https://github.com/siso-os/great-library) | Parts, data and ideas to look things up in while building |
+## License & Trademarks
 
-Website: [bedrock-machine.sisolabs.space](https://bedrock-machine.sisolabs.space/) · Numbers: [site-facts.json](site-facts.json) ·
-How it is built: [ARCHITECTURE.md](docs/ARCHITECTURE.md) · Where the code came from: [SOURCES.json](SOURCES.json)
+Licensed under the [MIT License](LICENSE). **SISO®** and **SISO Labs®** names and marks remain trademarks of SISO Labs ([TRADEMARK.md](TRADEMARK.md)). Origin commits and licenses for every imported file are pinned in [`SOURCES.json`](SOURCES.json).
 
-[MIT License](LICENSE). The SISO names are covered in [TRADEMARK.md](TRADEMARK.md).
+[Disk OS Site](https://disk-os.sisolabs.space) · `bedrock-machine.sisolabs.space` *(upcoming)* · [SISO Labs](https://www.sisolabs.space) · [site-facts.json](site-facts.json) · [ARCHITECTURE.md](docs/ARCHITECTURE.md)

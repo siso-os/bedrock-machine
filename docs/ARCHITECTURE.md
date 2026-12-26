@@ -1,7 +1,7 @@
 # Architecture
 
 Bedrock Machine is what a machine needs to stay up and to change safely. It is one of the two kernels of Bedrock: the other,
-[`bedrock`](https://github.com/siso-os/bedrock), proves that code is right before it ships. This one looks after the machine it ships to.
+[`siso-ecosystem`](https://github.com/siso-os/siso-ecosystem), proves that code is right before it ships. This one looks after the machine it ships to.
 
 ## Folders
 
@@ -47,7 +47,7 @@ prove that, it stops for a person. [RELEASE-RECEIVER.md](RELEASE-RECEIVER.md) ha
 | Use it for | Any app that keeps data | A tool with no data of its own |
 | Database and library | Backed up, migrated on a copy, restored if needed | Not looked at |
 | Keys | Several, with rotation and revocation | One |
-| Number of a failed release | Used up for good | Free again after going back. The failed version name stays blocked |
+| Number of a failed release | Used up for good | Used up for good (monotonic sequence burned in `state.json` and `journal.jsonl`; failed version name also stays quarantined) |
 | Source | Fetches from several places | A folder already on the machine |
 
 Use the receiver when in doubt.
@@ -62,8 +62,8 @@ one and why.
 
 | Repository | On a client's machine? | What it does with this one |
 |---|---|---|
-| [`bedrock`](https://github.com/siso-os/bedrock) | The small parts it needs | Proves the code that this one later installs |
-| [`agency-os`](https://github.com/siso-os/agency-os) | Yes | The product this one installs, backs up and keeps running |
+| [`siso-ecosystem`](https://github.com/siso-os/siso-ecosystem) (Bedrock) | The small parts it needs | Proves the code that this one later installs |
+| `siso-os/agency-os` *(upcoming)* | Yes | The product this one installs, backs up and keeps running |
 | [`agent-os`](https://github.com/siso-os/agent-os) | Never | Runs coding agents on our own machines |
 | [`great-library`](https://github.com/siso-os/great-library) | Never needed | Read while building |
 
