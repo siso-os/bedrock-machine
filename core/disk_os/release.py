@@ -25,12 +25,14 @@ thin tiering tmpwatch topology tracker traits tune update usage
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
 _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
+_LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
 PUBLIC_FILES = (
     "bin/born", "bin/siso-disk", "bin/siso-release-receive", "bin/siso-vault-serve",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
     *(f"core/disk_os/pg_recovery/{name}.py" for name in _PG_RECOVERY),
     *(f"core/disk_os/erp_switch/{name}.py" for name in _ERP_SWITCH),
+    *(f"core/disk_os/local_admission/{name}.py" for name in _LOCAL_ADMISSION),
     "core/native/siso_disk_native.c", "core/native/siso_fs_helper.c",
 )
 
