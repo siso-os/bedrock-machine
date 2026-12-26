@@ -4,8 +4,8 @@
   "domain": "bedrock-machine",
   "siteUrl": "https://bedrock-machine.sisolabs.space/",
   "version": "5.1.0",
-  "commit": "c772dcb414176313ec1c1053ad36a778cfe677f6",
-  "generatedAt": "2026-12-26T14:24:55Z",
+  "commit": "c6b898ceeb4c39050f8773584cf3aacca975b4d9",
+  "generatedAt": "2026-12-26T14:32:39Z",
   "license": "MIT",
   "counts": {
     "tests": 751,
