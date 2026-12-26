@@ -59,7 +59,7 @@ Every count below is emitted directly from this checkout by [`bin/emit-site-fact
 
 | Guarantee / Check | Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated test suite (Linux + macOS CI parity) | **783** tests across **61** files (**736** shared · **22** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated test suite (Linux + macOS CI parity) | **785** tests across **61** files (**738** shared · **22** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** client-enroll sequence bugs + **12 / 12** PostgreSQL faults caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Runtime dependencies & kernel boundary fence | **0** external runtime deps · **0** coding-agent refs in `core/`, `ops/`, `bin/` · **0** layer violations | Python 3.11+ stdlib only; `layers.json` holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
@@ -78,7 +78,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 helpers (`core/native`) | None (Python stdlib only) |
 | [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **783** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
+| [`tests/`](tests) | **785** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 
@@ -116,7 +116,7 @@ python3 bin/emit-site-facts.py --check # verify zero drift on site-facts.json
 gitleaks dir .                         # secret scan
 ```
 
-Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler and PostgreSQL 16 tools. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler and PostgreSQL 16 or newer. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 

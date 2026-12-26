@@ -6,8 +6,8 @@
   "version": "5.1.0",
   "license": "MIT",
   "generated_from": "bin/emit-site-facts.py",
-  "commit": "e742f706536e39f888df072a192d38f45b9e94c5",
-  "generated_at": "2026-12-26T18:08:16Z",
+  "commit": "4eecfec39aae81f68ef9815ed8860442d2b22c73",
+  "generated_at": "2026-12-26T18:41:02Z",
   "urls": {
     "site": "https://disk-os.sisolabs.space",
     "upcoming_site": "https://bedrock-machine.sisolabs.space",
@@ -15,7 +15,7 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 783,
+    "tests": 785,
     "testFiles": 61,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
@@ -39,8 +39,8 @@
       "ubuntu-latest",
       "macos-latest"
     ],
-    "total_tests": 783,
-    "shared_tests": 736,
+    "total_tests": 785,
+    "shared_tests": 738,
     "linux_only_tests": 22,
     "macos_only_tests": 25
   },
@@ -73,7 +73,7 @@
       "name": "pg-recovery",
       "path": "core/disk_os/pg_recovery",
       "files": 7,
-      "lines": 572
+      "lines": 591
     },
     {
       "name": "erp-switch",

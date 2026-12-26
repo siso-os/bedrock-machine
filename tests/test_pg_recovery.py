@@ -3,20 +3,41 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.pg_fixture import primary, proof, side_files
 from disk_os.pg_recovery import cli
 from disk_os.pg_recovery.logical import canonical
+from disk_os.pg_recovery.pg import TOOLS, _installation
 from disk_os.pg_recovery.physical import replay, segments, verify_physical
 from disk_os.pg_recovery.proof import NAME_OF_SET, capacity, checkpoint, verify_binding, verify_set
 from disk_os.release_receiver.errors import Refused
 
 
 class Protocol(unittest.TestCase):
+    def test_discovery_prefers_first_complete_supported_installation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = []
+            for major in (15, 19, 18, 16):
+                folder = Path(tmp) / str(major) / "bin"
+                folder.mkdir(parents=True)
+                folders.append(str(folder))
+                initdb = folder / "initdb"
+                initdb.write_text(f"#!/bin/sh\necho 'initdb (PostgreSQL) {major}.1 (distribution build)'\n")
+                initdb.chmod(0o700)
+                for tool in TOOLS:
+                    if tool != "initdb" and not (major == 19 and tool == "pg_verifybackup"):
+                        (folder / tool).symlink_to("initdb")
+            with patch.dict(os.environ, PATH=os.pathsep.join(folders)):
+                _installation.cache_clear()
+                self.addCleanup(_installation.cache_clear)
+                self.assertEqual(_installation(), (Path(folders[2]), 18))
+
     def test_capacity_includes_two_copies_candidate_restore_and_backlog(self):
         self.assertEqual(capacity(38, 10, 3, 5), 38)
         with self.assertRaises(Refused):
@@ -65,6 +86,13 @@ class Recovery(unittest.TestCase):
         cls.digest = proof(cls.pg, cls.root)
         cls.folder, cls.files = cls.root / "proof", cls.root / "files"
         cls.record = json.loads((cls.folder / NAME_OF_SET).read_bytes())
+
+    def test_physical_tools_must_match_live_major(self):
+        folder, major = _installation()
+        self.assertEqual(int(self.pg.sql("SHOW server_version_num")) // 10000, major)
+        with patch("disk_os.pg_recovery.pg._installation", return_value=(folder, major + 1)):
+            with self.assertRaisesRegex(Refused, "postgresql_major_mismatch"):
+                self.pg.identity()
 
     def test_post_base_transaction_replayed(self):
         record = verify_set(self.pg, self.folder, self.files, self.digest)

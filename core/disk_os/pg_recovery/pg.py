@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,21 +17,35 @@ from ..release_receiver.errors import Refused
 from ..release_receiver.trust import NAME, strict_json, whole
 
 
+MIN_MAJOR = 16
+TOOLS = ("initdb", "postgres", "pg_ctl", "pg_dump", "pg_restore", "pg_basebackup", "pg_verifybackup", "pg_waldump", "psql")
+
+
+def _version_key(folder: Path) -> tuple[int, ...]:
+    return tuple(map(int, re.findall(r"\d+", folder.parent.name)))
+
+
 @lru_cache
-def binaries() -> Path:
+def _installation() -> tuple[Path, int]:
+    """Respect PATH first. Use a complete toolchain from one installation for physical recovery."""
     dirs = [Path(p) for p in os.get_exec_path() if os.path.isabs(p)]
-    for folder in list(dirs):
-        if folder.name == "shims":
-            dirs.extend(sorted((folder.parent / "installs/postgres").glob("16.*/bin"), reverse=True))
-    dirs.extend([Path("/usr/lib/postgresql/16/bin"), Path("/opt/homebrew/opt/postgresql@16/bin"),
-                 Path("/usr/local/opt/postgresql@16/bin")])
-    for folder in dirs:
-        if not (folder / "initdb").is_file():
+    roots = [(folder.parent / "installs/postgres", "[0-9]*.[0-9]*/bin") for folder in dirs if folder.name == "shims"]
+    roots.extend([(Path("/usr/lib/postgresql"), "[0-9]*/bin"), (Path("/opt/homebrew/opt"), "postgresql@*/bin"),
+                  (Path("/usr/local/opt"), "postgresql@*/bin")])
+    for root, pattern in roots:
+        dirs.extend(sorted(root.glob(pattern), key=_version_key, reverse=True))
+    for folder in dict.fromkeys(dirs):
+        if not all(os.access(folder / tool, os.X_OK) for tool in TOOLS):
             continue
         version = subprocess.run([folder / "initdb", "--version"], capture_output=True, timeout=10)
-        if version.returncode == 0 and b"PostgreSQL) 16." in version.stdout:
-            return folder
-    raise Refused("postgresql_16_tools_required")
+        match = re.match(rb"initdb \(PostgreSQL\) (\d+)\.", version.stdout)
+        if version.returncode == 0 and match and int(match[1]) >= MIN_MAJOR:
+            return folder, int(match[1])
+    raise Refused("postgresql_16_or_newer_tools_required")
+
+
+def binaries() -> Path:
+    return _installation()[0]
 
 
 def run(tool, *args, env=None, output=subprocess.PIPE, timeout=3600):
@@ -69,12 +84,16 @@ class Pg:
         return strict_json(self.sql(statement).encode())
 
     def identity(self) -> dict:
-        return self.record("""
+        identity = self.record("""
             SELECT json_build_object('system_identifier', system_identifier::text,
-                'timeline', timeline_id, 'database', current_database())
+                'timeline', timeline_id, 'database', current_database(),
+                'major', current_setting('server_version_num')::int / 10000)
             FROM pg_control_system(), pg_control_checkpoint()
-            WHERE NOT pg_is_in_recovery() AND current_setting('server_version_num')::int / 10000 = 16
+            WHERE NOT pg_is_in_recovery()
         """)
+        if identity.pop("major") != _installation()[1]:
+            raise Refused("postgresql_major_mismatch")
+        return identity
 
 
 def transfer_command(folder: Path, action: str) -> str:

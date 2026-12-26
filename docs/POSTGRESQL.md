@@ -1,6 +1,6 @@
-# PostgreSQL 16 proofs and signed code switches
+# PostgreSQL recovery proofs and signed code switches
 
-Use Python 3.12+ and PostgreSQL 16 tools in PATH. Both commands use an explicit local Unix socket. They ignore inherited libpq settings and never prompt for a password. Provision local authentication for the operator independently. Keep backups, archives, keys and the install root private and outside the data directory.
+Use Python 3.12+ and PostgreSQL 16 or newer. Put the complete PostgreSQL bin directory matching the primary's major version first in PATH. The verifier rejects a major version mismatch before physical recovery. Both commands use an explicit local Unix socket. They ignore inherited libpq settings and never prompt for a password. Provision local authentication for the operator independently. Keep backups, archives, keys and the install root private and outside the data directory.
 
 ```sh
 export PYTHONPATH=core

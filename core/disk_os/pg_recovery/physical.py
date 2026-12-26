@@ -45,7 +45,7 @@ def segment_hash(path: Path, record: dict) -> str:
     if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
         raise Refused("wal_length_or_gap")
     with path.open("rb") as handle:
-        # XLogLongPageHeaderData on little-endian, 64-bit PostgreSQL 16.
+        # XLogLongPageHeaderData on little-endian, 64-bit PostgreSQL.
         flags, timeline, address, system, segment_size = struct.unpack("<2xHIQ8xQI", handle.read(36))
     offset = (int(path.name[8:16], 16) << 32) + int(path.name[16:], 16) * size
     if (not flags & 2 or timeline != record["timeline"] or address != offset

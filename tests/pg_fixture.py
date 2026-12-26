@@ -1,4 +1,4 @@
-"""Real PostgreSQL 16, isolated by a private temporary Unix socket."""
+"""Real PostgreSQL 16 or newer, isolated by a private temporary Unix socket."""
 from contextlib import contextmanager
 import hashlib
 import json
