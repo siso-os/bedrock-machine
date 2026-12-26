@@ -45,8 +45,8 @@ jobs:
         run: gitleaks git --redact --no-banner .
       - name: Layers, no coding agent, nothing private
         run: python3 tests/run.py boundary
-      - name: Facts match the code
-        run: python3 bin/emit-site-facts.py --check
+      - name: Check inspection, boot page and timing inputs byte for byte
+        run: python3 -B bin/emit-site-facts.py --check
       - name: Btrfs, restic and distribution PostgreSQL tools
         if: runner.os == 'Linux'
         run: |

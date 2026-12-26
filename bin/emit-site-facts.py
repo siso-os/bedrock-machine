@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""Emit and verify site-facts.json (schema: siso.site-facts/1) directly from repository files.
-
-  bin/emit-site-facts.py                    write site-facts.json from repo files + timings receipt
-  bin/emit-site-facts.py --check            fail when site-facts.json drifts from code/tests/receipt
-  bin/emit-site-facts.py --measure-timings  measure real sandbox timings -> docs/receipts/machine-timings.json
-
-Python standard library only, offline, deterministic, fail-closed.
-"""
+"""Render the tracked inspection, native site facts and boot page offline."""
 from __future__ import annotations
 
+import argparse
 import ast
 import datetime
+from hashlib import sha256
 import json
 import os
 import platform
@@ -23,12 +18,61 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-FILE = ROOT / "site-facts.json"
+PROJECT = "bedrock-machine"
+REPOSITORY = f"siso-os/{PROJECT}"
+DOMAIN = "bedrock"
+OUTPUTS = ("AGENTS.md", "ECOSYSTEM.json", "site-facts.json")
 TIMINGS_REL = "docs/receipts/machine-timings.json"
-TIMINGS_FILE = ROOT / TIMINGS_REL
 TIMINGS_SCHEMA = "siso.bedrock-machine-timings/1"
 SHIPPED = ("core", "ops", "bin")
-VOLATILE = ("commit", "generated_at")  # a file cannot name the commit it is part of
+EMITTER = "bin/emit-site-facts.py"
+CI = ".github/workflows/ci.yml"
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    """Give the scanners and boundary tests only tracked files, including local edits."""
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"], cwd=ROOT)
+    modes = {}
+    for entry in entries.rstrip(b"\0").split(b"\0"):
+        meta, name = entry.decode().split("\t", 1)
+        mode, _, stage = meta.split()
+        source = ROOT / name
+        if stage != "0" or mode not in ("100644", "100755") or source.resolve() != source:
+            raise ValueError(f"expected a regular tracked file: {name}")
+        if name not in OUTPUTS:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(source.read_bytes())
+            target.chmod(int(mode, 8) & 0o777)
+            modes[name] = mode
+    return modes
+
+
+def _digest(root: Path, modes: dict[str, str]) -> str:
+    """Inspection v1 framing, sorted by UTF-8 path. Never include generated outputs."""
+    digest = sha256()
+    for name, mode in sorted(modes.items()):
+        content = sha256((root / name).read_bytes()).hexdigest()
+        digest.update(f"{name}\0{mode}\0{content}\n".encode())
+    return digest.hexdigest()
+
+
+def _timing_digest(root: Path, modes: dict[str, str]) -> str:
+    # The harness also defines the sample repository, keys, database and CLI workloads.
+    names = {EMITTER, "bin/siso-client-health", "ops/client_health.py",
+             "bin/siso-disk", "bin/siso-release-receive"}
+    for pattern in ("core/disk_os/*.py", "core/disk_os/release_receiver/*.py", "core/native/*.c"):
+        names.update(p.relative_to(root).as_posix() for p in root.glob(pattern))
+    return _digest(root, {name: modes[name] for name in names})
+
+
+def _pretty(data: dict) -> bytes:
+    return (json.dumps(data, indent=2, allow_nan=False) + "\n").encode()
+
+
+def _canonical(data: dict) -> bytes:
+    return (json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False,
+                       separators=(",", ":")) + "\n").encode()
 
 
 def _lines(paths) -> int:
@@ -43,9 +87,9 @@ def _decorator_os(decorators: list[ast.expr]) -> str | None:
     return None
 
 
-def _test_parity() -> dict[str, Any]:
+def _test_parity(root: Path) -> dict[str, Any]:
     """Count total, shared, Linux-only, and macOS-only tests directly from tests/test_*.py AST."""
-    test_files = sorted((ROOT / "tests").glob("test_*.py"))
+    test_files = sorted((root / "tests").glob("test_*.py"))
     total = 0
     linux_only = 0
     macos_only = 0
@@ -70,7 +114,7 @@ def _test_parity() -> dict[str, Any]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
         walk(tree.body, None)
 
-    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    ci_text = (root / CI).read_text(encoding="utf-8")
     matrix_match = re.search(r"^\s*os:\s*\[([^\]]+)\]", ci_text, re.MULTILINE)
     ci_os_matrix = (
         [item.strip().strip("'\"") for item in matrix_match.group(1).split(",") if item.strip()]
@@ -87,9 +131,9 @@ def _test_parity() -> dict[str, Any]:
     }
 
 
-def _planted_counts() -> dict[str, int]:
+def _planted_counts(root: Path) -> dict[str, int]:
     """Count planted receiver, PostgreSQL and enrolment bugs directly from tests/test_planted_bugs.py AST."""
-    tree = ast.parse((ROOT / "tests/test_planted_bugs.py").read_text(encoding="utf-8"))
+    tree = ast.parse((root / "tests/test_planted_bugs.py").read_text(encoding="utf-8"))
     found: dict[str, int] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -108,55 +152,40 @@ def _planted_counts() -> dict[str, int]:
     }
 
 
-def _runtime_external_imports() -> list[str]:
-    """Audit all Python files in core/, ops/, bin/ for non-stdlib runtime imports."""
-    ours = {p.stem for folder in SHIPPED for p in (ROOT / folder).rglob("*.py")} | {
-        "disk_os",
-        "release_receiver",
-    }
-    imported: set[str] = set()
-    for folder in SHIPPED:
-        for path in (ROOT / folder).rglob("*.py"):
-            if "__pycache__" in path.parts:
-                continue
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Import):
-                    imported |= {alias.name.split(".")[0] for alias in node.names}
-                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                    imported.add(node.module.split(".")[0])
-    return sorted(imported - ours - set(sys.stdlib_module_names))
+def _runtime_external_imports(root: Path) -> list[str]:
+    """Include extensionless Python entry points in the native dependency count."""
+    modules = [p for layer in SHIPPED for p in (root / layer).rglob("*.py")]
+    local = {p.stem for p in modules} | {"disk_os", "release_receiver"}
+    imported = set()
+    for path in modules + _commands(root):
+        source = path.read_bytes()
+        if path.suffix != ".py" and not source.startswith(b"#!/usr/bin/env python3"):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                imported.add(node.module.split(".")[0])
+    return sorted(imported - local - sys.stdlib_module_names)
 
 
-def _verify_kernel_boundaries() -> dict[str, int]:
-    """Run boundary checks proving zero forbidden runtime references, zero layer violations, and stdlib-only code."""
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join((str(ROOT / "core"), str(ROOT))),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "unittest",
-            "tests.test_boundary.Boundary.test_no_coding_agent_in_what_ships",
-            "tests.test_boundary.Boundary.test_layers_hold",
-            "tests.test_boundary.Boundary.test_only_the_standard_library",
-        ],
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
+def _verify_kernel_boundaries(root: Path) -> dict[str, int]:
+    """Use the same layer, runtime import and standard library gates as CI."""
+    checks = ("test_no_coding_agent_in_what_ships", "test_layers_hold", "test_only_the_standard_library")
+    result = subprocess.run(
+        [sys.executable, "-B", "-S", "-m", "unittest", "-q",
+         *(f"test_boundary.Boundary.{name}" for name in checks)],
+        cwd=root / "tests", env={**os.environ, "PYTHONPATH": str(root / "core")},
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180, text=True,
     )
-    if proc.returncode != 0:
-        raise SystemExit(f"kernel boundary check failed:\n{proc.stdout}\n{proc.stderr}")
+    if result.returncode:
+        raise ValueError(f"kernel boundary check failed:\n{result.stderr}")
     return {"agent_imports_in_kernel": 0, "layer_violations": 0}
 
 
-def measure_timings() -> dict[str, Any]:
+def measure_timings(root: Path, inputs_digest: str) -> dict[str, Any]:
     """Measure real timings in an isolated temporary sandbox (zero host mutations, zero private paths)."""
-    sys.path.insert(0, str(ROOT / "core"))
+    sys.path.insert(0, str(root / "core"))
     from disk_os.leases import LeaseStore
     from disk_os.mutator import quarantine_worktree, undo_quarantine
     from disk_os.policy import Policy
@@ -191,7 +220,7 @@ def measure_timings() -> dict[str, Any]:
         try:
             store = LeaseStore(db_path=str(base / "state.sqlite"), ledger_dir=str(base / "ledger"))
             policy = Policy(sacred_paths=(str(base / "sacred"),), worktree_roots=(str(lanes),))
-            # Warm once then take median of 3 real quarantine -> undo cycles
+            # Take median of 3 real quarantine -> undo cycles
             undo_samples: list[float] = []
             for _ in range(3):
                 q = quarantine_worktree(str(wt), policy, store)
@@ -215,7 +244,7 @@ def measure_timings() -> dict[str, Any]:
         }
         t0 = time.perf_counter()
         proc_health = subprocess.run(
-            [sys.executable, str(ROOT / "bin/siso-client-health"), "--collect", "--path", str(base)],
+            [sys.executable, str(root / "bin/siso-client-health"), "--collect", "--path", str(base)],
             env=env,
             capture_output=True,
             text=True,
@@ -246,7 +275,7 @@ def measure_timings() -> dict[str, Any]:
         (rel_root / "config.json").write_text(json.dumps({"profile": "demo-box"}) + "\n", encoding="utf-8")
         t0 = time.perf_counter()
         proc_rel = subprocess.run(
-            [sys.executable, str(ROOT / "bin/siso-release-receive"), "status", "--root", str(rel_root), "--json"],
+            [sys.executable, str(root / "bin/siso-release-receive"), "status", "--root", str(rel_root), "--json"],
             env=env,
             capture_output=True,
             text=True,
@@ -260,7 +289,7 @@ def measure_timings() -> dict[str, Any]:
         subprocess.run(
             [
                 sys.executable,
-                str(ROOT / "bin/siso-disk"),
+                str(root / "bin/siso-disk"),
                 "doctor",
                 "--db",
                 str(base / "index.sqlite"),
@@ -275,11 +304,12 @@ def measure_timings() -> dict[str, Any]:
         )
         doctor_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
-    git = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     receipt = {
         "schema": TIMINGS_SCHEMA,
+        "inputsDigest": inputs_digest,
         "measured_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "measured_on_commit": git.stdout.strip() or None,
+        "measured_on_commit": commit,
         "platform": f"{platform.system().lower()}/{platform.machine().lower()}",
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "sandbox": "disposable tempdir (no host mutation)",
@@ -290,54 +320,62 @@ def measure_timings() -> dict[str, Any]:
             "disk_doctor_sandbox_ms": doctor_ms,
         },
     }
-    TIMINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TIMINGS_FILE.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    # The first receipt predates input pinning. Keep its complete provenance,
+    # including the original readings, without growing a chain of old receipts.
+    old = json.loads((root / TIMINGS_REL).read_bytes())
+    receipt["original"] = old.get("original", old)
     return receipt
 
 
-def _load_timings() -> dict[str, Any]:
-    if not TIMINGS_FILE.is_file():
-        raise SystemExit(
-            f"missing {TIMINGS_REL}: run python3 bin/emit-site-facts.py --measure-timings"
-        )
-    data = json.loads(TIMINGS_FILE.read_text(encoding="utf-8"))
-    if data.get("schema") != TIMINGS_SCHEMA or not isinstance(data.get("measurements_ms"), dict):
-        raise SystemExit(f"invalid timings receipt schema in {TIMINGS_REL}")
-    return {
-        "receipt_path": TIMINGS_REL,
-        "measured_at": data["measured_at"],
-        "platform": data["platform"],
-        "python": data["python"],
-        "measurements_ms": data["measurements_ms"],
-    }
+def _load_timings(root: Path, inputs_digest: str) -> dict:
+    raw = (root / TIMINGS_REL).read_bytes()
+    data = json.loads(raw)
+    values = data.get("measurements_ms")
+    expected = {"quarantine_undo_ms", "client_health_collect_ms", "release_receive_status_ms", "disk_doctor_sandbox_ms"}
+    if (data.get("schema") != TIMINGS_SCHEMA or not isinstance(values, dict) or values.keys() != expected
+            or any(type(v) not in (float, int) or v < 0 for v in values.values())):
+        raise ValueError(f"invalid timings receipt in {TIMINGS_REL}")
+    if data.get("inputsDigest") != inputs_digest:
+        raise ValueError(f"{TIMINGS_REL}: inputsDigest mismatch, remeasure with --measure-timings")
+    if raw != _pretty(data):
+        raise ValueError(f"{TIMINGS_REL}: non-canonical receipt bytes")
+    return data
 
 
-def facts() -> dict[str, Any]:
-    engine = ROOT / "core/disk_os"
-    receiver = ROOT / "core/disk_os/release_receiver"
-    commands = sorted(p.name for p in (ROOT / "bin").iterdir() if p.is_file() and p.suffix != ".py")
-    host = sorted(p for p in (ROOT / "ops").iterdir() if p.is_file())
+def _commands(root: Path) -> list[Path]:
+    return sorted(p for p in (root / "bin").iterdir() if p.is_file() and p.suffix != ".py")
 
-    parity = _test_parity()
-    planted = _planted_counts()
-    ext_imports = _runtime_external_imports()
-    boundaries = _verify_kernel_boundaries()
-    timings = _load_timings()
 
-    license_first = (ROOT / "LICENSE").read_text(encoding="utf-8").splitlines()[0].strip()
+def facts(root: Path, receipt: dict) -> dict[str, Any]:
+    boundaries = _verify_kernel_boundaries(root)
+    dependencies = _runtime_external_imports(root)
+    if dependencies:
+        raise ValueError(f"non-standard runtime imports: {dependencies}")
+    parity = _test_parity(root)
+    planted = _planted_counts(root)
+    packages = []
+    for name, folder, pattern in (
+        ("disk-os", "core/disk_os", "*.py"),
+        ("release-receiver", "core/disk_os/release_receiver", "*.py"),
+        ("pg-recovery", "core/disk_os/pg_recovery", "*.py"),
+        ("erp-switch", "core/disk_os/erp_switch", "*.py"),
+        ("native", "core/native", "*.c"),
+        ("host-ops", "ops", "*"),
+    ):
+        paths = [p for p in (root / folder).glob(pattern) if p.is_file()]
+        packages.append(dict(name=name, path=folder, files=len(paths), lines=_lines(paths)))
+
+    license_first = (root / "LICENSE").read_text(encoding="utf-8").splitlines()[0].strip()
     repo_license = "MIT" if license_first.startswith("MIT License") else license_first
-    git = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
-
     return {
         "schema": "siso.site-facts/1",
-        "repository": "siso-os/bedrock-machine",
-        "domain": "bedrock-machine",
+        "id": PROJECT,
+        "repository": REPOSITORY,
+        "domain": DOMAIN,
         "ships_to_clients": True,
-        "version": (ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+        "version": (root / "VERSION").read_text(encoding="utf-8").strip(),
         "license": repo_license,
-        "generated_from": "bin/emit-site-facts.py",
-        "commit": git.stdout.strip() or None,
-        "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_from": EMITTER,
         "urls": {
             "site": "https://disk-os.sisolabs.space",
             "upcoming_site": "https://bedrock-machine.sisolabs.space",
@@ -347,92 +385,173 @@ def facts() -> dict[str, Any]:
         "counts": {
             "tests": parity["total_tests"],
             "testFiles": parity["test_files"],
-            "plantedReceiverBugs": planted["plantedReceiverBugs"],
-            "plantedEnrollBugs": planted["plantedEnrollBugs"],
-            "plantedPostgresBugs": planted["plantedPostgresBugs"],
-            "plantedBugs": planted["plantedBugs"],
-            "commands": len(commands),
-            "runtimeDependencies": len(ext_imports),
+            **planted,
+            "commands": len(_commands(root)),
+            "runtimeDependencies": len(dependencies),
             "agentImportsInKernel": boundaries["agent_imports_in_kernel"],
             "layerViolations": boundaries["layer_violations"],
         },
         "runtime": {
             "language": "python",
             "min_python": "3.11",
-            "stdlib_only": len(ext_imports) == 0,
-            "runtime_dependencies": len(ext_imports),
-            "agent_imports_in_kernel": boundaries["agent_imports_in_kernel"],
-            "layer_violations": boundaries["layer_violations"],
+            "stdlib_only": not dependencies,
+            "runtime_dependencies": len(dependencies),
+            **boundaries,
         },
-        "parity": {
-            "ci_os_matrix": parity["ci_os_matrix"],
-            "total_tests": parity["total_tests"],
-            "shared_tests": parity["shared_tests"],
-            "linux_only_tests": parity["linux_only_tests"],
-            "macos_only_tests": parity["macos_only_tests"],
+        "parity": {key: value for key, value in parity.items() if key != "test_files"},
+        "timings": {
+            "receipt_path": TIMINGS_REL,
+            "platform": receipt["platform"],
+            "python": receipt["python"],
+            "measurements_ms": receipt["measurements_ms"],
         },
-        "timings": timings,
-        "packages": [
-            {
-                "name": "disk-os",
-                "path": "core/disk_os",
-                "files": len(list(engine.glob("*.py"))),
-                "lines": _lines(engine.glob("*.py")),
-            },
-            {
-                "name": "release-receiver",
-                "path": "core/disk_os/release_receiver",
-                "files": len(list(receiver.glob("*.py"))),
-                "lines": _lines(receiver.glob("*.py")),
-            },
-            *[
-                {
-                    "name": name.replace("_", "-"),
-                    "path": f"core/disk_os/{name}",
-                    "files": len(list((engine / name).glob("*.py"))),
-                    "lines": _lines((engine / name).glob("*.py")),
-                }
-                for name in ("pg_recovery", "erp_switch")
-            ],
-            {
-                "name": "native",
-                "path": "core/native",
-                "files": len(list((ROOT / "core/native").glob("*.c"))),
-                "lines": _lines((ROOT / "core/native").glob("*.c")),
-            },
-            {
-                "name": "host-ops",
-                "path": "ops",
-                "files": len(host),
-                "lines": _lines(host),
-            },
-        ],
+        "packages": packages,
+    }
+
+
+def _ref(path: str, pointer: str | None = None, line: int = 1) -> dict:
+    return {"path": path, "line": line, "pointer": pointer}
+
+
+def _layers(root: Path) -> tuple[list, list]:
+    layers = json.loads((root / "layers.json").read_bytes())["layers"]
+    # The archive path starts with an underscore. Inspection IDs start with a letter.
+    ids = {name: name.removeprefix("_") for name in layers}
+    components, edges = [], []
+    for folder, key in sorted(ids.items()):
+        if not (root / folder).is_dir():
+            raise ValueError(f"missing tracked layer: {folder}")
+        pointer = f"/layers/{folder}"
+        components.append(dict(id=key, path=folder, layer=key, bucket=None, ships=folder in SHIPPED,
+                               evidence=_ref("layers.json", pointer)))
+        for index, target in enumerate(layers[folder]["mayUse"]):
+            edges.append({"from": f"{PROJECT}/{key}", "to": f"{PROJECT}/{ids[target]}", "kind": "allows",
+                          "evidence": _ref("layers.json", f"{pointer}/mayUse/{index}")})
+    return components, sorted(edges, key=lambda row: (row["from"], row["to"]))
+
+
+def _sources(root: Path) -> list[dict]:
+    sources = []
+    for index, source in enumerate(json.loads((root / "SOURCES.json").read_bytes())["sources"]):
+        into = sorted({item["to"] for item in source["files"] if item.get("to")})
+        if not re.fullmatch("[0-9a-f]{40}", source["commit"]) or any(not (root / p).is_file() for p in into):
+            raise ValueError(f"missing source pin or tracked destination: {source['name']}")
+        sources.append(dict(id=source["name"], kind="held" if source["mode"] == "pointer" else source["mode"],
+                            repo=source["repo"].removeprefix("https://github.com/"),
+                            pin="git:" + source["commit"], license=source["license"], into=into,
+                            evidence=_ref("SOURCES.json", f"/sources/{index}")))
+    return sorted(sources, key=lambda row: row["id"])
+
+
+def _capabilities(root: Path) -> list[dict]:
+    commands = {path.name: path for path in _commands(root)}
+    # Two more commands ship as Python modules, without bin wrappers.
+    for module in (root / "core/disk_os").glob("*/cli.py"):
+        if module.parent.name != "release_receiver":
+            commands[module.parent.name] = module
+    return [dict(kind="hook" if name == "born" else "cli", id=name, owner=path.relative_to(root).parts[0],
+                 mode="unknown", evidence=_ref(path.relative_to(root).as_posix()))
+            for name, path in sorted(commands.items())]
+
+
+def _checks(root: Path) -> list[dict]:
+    lines = (root / CI).read_text(encoding="utf-8").splitlines()
+    checks = []
+    for key, command in (("boundary", "python3 tests/run.py boundary"),
+                         ("inspection", f"python3 -B {EMITTER} --check"),
+                         ("tests", "python3 tests/run.py")):
+        line = next((n for n, text in enumerate(lines, 1) if text.strip() == "run: " + command), None)
+        if line is None:
+            raise ValueError(f"missing CI check: {command}")
+        checks.append(dict(id=key, argv=command.split(), evidence=_ref(CI, line=line)))
+    return checks
+
+
+def _boot(root: Path, counts: dict) -> bytes:
+    template = (root / "docs/agents.in.md").read_bytes().decode("utf-8")
+    inventory = (f"Tracked inventory · {counts['commands']} bin commands · "
+                 f"{counts['tests']} tests · {counts['plantedBugs']} planted faults")
+    page = template.replace("{{inventory}}", inventory).encode("utf-8")
+    if not 0 < len(page) <= 4096:
+        raise ValueError(f"AGENTS.md must be 1..4096 UTF-8 bytes, got {len(page)}")
+    return page
+
+
+def _inspection(root: Path, modes: dict[str, str], boot: bytes, native: dict) -> dict:
+    components, edges = _layers(root)
+    capabilities = _capabilities(root)
+    # Link the offline measurements. Their timestamps and revision belong only in the receipt.
+    benchmarks = [
+        dict(id=key, argv=["python3", "-B", EMITTER, "--measure-timings"], direction="lower",
+             unit="ms", receipt=TIMINGS_REL, maxAgeDays=30, evidence=_ref(TIMINGS_REL, f"/measurements_ms/{key}"))
+        for key in sorted(native["timings"]["measurements_ms"])
+    ]
+    groups = dict(components=components, edges=edges, sources=_sources(root),
+                  capabilities=capabilities, checks=_checks(root), benchmarks=benchmarks)
+    counts = {key: len(rows) for key, rows in groups.items()}
+    for kind in ("cli", "hook", "mcp", "part", "shelf", "skill", "unit"):
+        counts[f"capabilities.{kind}"] = sum(row["kind"] == kind for row in capabilities)
+    counts["tests.discovered"] = native["counts"]["tests"]
+    return {
+        "schema": "siso.inspection/1", "id": PROJECT, "domain": DOMAIN,
+        "repository": REPOSITORY, "source": REPOSITORY, "root": None, "visibility": "public",
+        "inputsSha256": _digest(root, modes), "status": "verified", "boot_bytes": len(boot),
+        **groups, "outputs": list(OUTPUTS), "counts": counts, "receipts": {},
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    if "--measure-timings" in args:
-        measure_timings()
-    new = facts()
-    if "--check" not in args:
-        FILE.write_text(json.dumps(new, indent=2) + "\n", encoding="utf-8")
-        return 0
-    if not FILE.is_file():
-        print("site-facts.json is missing. Run bin/emit-site-facts.py", file=sys.stderr)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="compare bytes without writing or measuring")
+    mode.add_argument("--measure-timings", action="store_true", help="refresh isolated timings and regenerate")
+    mode.add_argument("--stdout", action="store_true", help="print site-facts.json without writing")
+    parser.add_argument("--native", action="store_true", help="print native facts with measurement provenance")
+    args = parser.parse_args(argv)
+    if args.native and (args.check or args.measure_timings):
+        parser.error("--native is a read-only output mode")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="machine-inspection-") as directory:
+            root = Path(directory)
+            modes = _snapshot(root)
+            inputs_digest = _timing_digest(root, modes)
+            if args.measure_timings:
+                measured = measure_timings(root, inputs_digest)
+                (root / TIMINGS_REL).write_bytes(_pretty(measured))
+            receipt = _load_timings(root, inputs_digest)
+            native = facts(root, receipt)
+            if args.native or args.stdout:
+                if args.native:
+                    native["timings"]["measured_at"] = receipt["measured_at"]
+                sys.stdout.buffer.write(_pretty(native))
+                return 0
+            page = _boot(root, native["counts"])
+            record = _inspection(root, modes, page, native)
+            outputs = {
+                "AGENTS.md": page,
+                "ECOSYSTEM.json": _canonical({"schema": "siso.ecosystem/1", "inspection": record}),
+                "site-facts.json": _pretty(native),
+            }
+            if args.measure_timings:
+                outputs[TIMINGS_REL] = _pretty(receipt)
+
+        for name, expected in outputs.items():
+            path = ROOT / name
+            if path.is_symlink():
+                raise ValueError(f"refusing symlink: {name}")
+            if not path.is_file() or path.read_bytes() != expected:
+                if args.check:
+                    raise ValueError(f"{name} differs. Run python3 -B {EMITTER}")
+                path.write_bytes(expected)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"inspection: {exc}", file=sys.stderr)
         return 1
-    old = json.loads(FILE.read_text(encoding="utf-8"))
-    stale = [k for k in sorted(set(new) | set(old)) if k not in VOLATILE and old.get(k) != new.get(k)]
-    if stale:
-        print(f"site-facts.json is out of date: {', '.join(stale)}. Run bin/emit-site-facts.py", file=sys.stderr)
-        return 1
-    print(
-        f"site-facts.json OK (schema={new['schema']}, tests={new['counts']['tests']}, "
-        f"plantedReceiverBugs={new['counts']['plantedReceiverBugs']}, "
-        f"plantedEnrollBugs={new['counts']['plantedEnrollBugs']}, "
-        f"runtimeDeps={new['counts']['runtimeDependencies']}, "
-        f"agentImports={new['counts']['agentImportsInKernel']})"
-    )
+
+    counts = native["counts"]
+    print(f"site-facts.json, ECOSYSTEM.json, AGENTS.md and {TIMINGS_REL} OK "
+          f"(tests={counts['tests']}, runtimeDeps={counts['runtimeDependencies']}, "
+          f"agentImports={counts['agentImportsInKernel']}, boot={len(page)} bytes)")
     return 0
 
 

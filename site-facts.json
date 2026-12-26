@@ -1,13 +1,12 @@
 {
   "schema": "siso.site-facts/1",
+  "id": "bedrock-machine",
   "repository": "siso-os/bedrock-machine",
-  "domain": "bedrock-machine",
+  "domain": "bedrock",
   "ships_to_clients": true,
   "version": "5.1.0",
   "license": "MIT",
   "generated_from": "bin/emit-site-facts.py",
-  "commit": "4eecfec39aae81f68ef9815ed8860442d2b22c73",
-  "generated_at": "2026-12-26T18:41:02Z",
   "urls": {
     "site": "https://disk-os.sisolabs.space",
     "upcoming_site": "https://bedrock-machine.sisolabs.space",
@@ -15,8 +14,8 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 785,
-    "testFiles": 61,
+    "tests": 794,
+    "testFiles": 62,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
     "plantedPostgresBugs": 12,
@@ -39,21 +38,20 @@
       "ubuntu-latest",
       "macos-latest"
     ],
-    "total_tests": 785,
-    "shared_tests": 738,
+    "total_tests": 794,
+    "shared_tests": 747,
     "linux_only_tests": 22,
     "macos_only_tests": 25
   },
   "timings": {
     "receipt_path": "docs/receipts/machine-timings.json",
-    "measured_at": "2026-12-26T15:00:53Z",
     "platform": "darwin/x86_64",
     "python": "3.12",
     "measurements_ms": {
-      "quarantine_undo_ms": 15.17,
-      "client_health_collect_ms": 551.6,
-      "release_receive_status_ms": 1412.5,
-      "disk_doctor_sandbox_ms": 5975.7
+      "quarantine_undo_ms": 6.31,
+      "client_health_collect_ms": 85.5,
+      "release_receive_status_ms": 175.3,
+      "disk_doctor_sandbox_ms": 1681.2
     }
   },
   "packages": [
