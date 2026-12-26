@@ -1,17 +1,19 @@
 """Named admission cases for the repository's top-level inventory and CI."""
+import base64
 import datetime as dt
 import os
-from unittest.mock import patch
+import subprocess
+from unittest.mock import ANY, patch
 
 from tests.local_admission import test_local_admission as cases
 from disk_os import release
-from disk_os.local_admission import inspect_platform, parse_platform_policy, render_platform_policy
+from disk_os.local_admission import contracts, inspect_platform, parse_platform_policy, render_platform_policy
 from disk_os.local_admission.observer import PROBES
 from disk_os.local_admission.profile import validate_profile
 from disk_os.release_receiver import ed25519
 from disk_os.release_receiver.errors import Refused
 from disk_os.release_receiver.state import Home, stamp
-from disk_os.release_receiver.trust import strict_json
+from disk_os.release_receiver.trust import KEYS_SCHEMA, strict_json
 
 
 class Admission(cases.AdmissionCase):
@@ -126,14 +128,54 @@ class Admission(cases.AdmissionCase):
                     self.denied("REJECT_POLICY_INSIDE_CANDIDATE", **{name: path})
 
     def test_signature_covers_full_record_and_both_verifiers_must_agree(self):
-        envelope = cases.signed(self.record)
-        envelope["admission"]["observer_proof"]["inner"]["pid"] = 42
-        self.denied("REJECT_INVALID_SIGNATURE", envelope)
+        tampered = cases.signed(self.record)
+        tampered["admission"]["observer_proof"]["inner"]["pid"] = 42
+        malleable = cases.signed(self.record)
+        raw = base64.b64decode(malleable["signature"])
+        s = int.from_bytes(raw[32:], "little") + ed25519.L  # same equation, s out of range
+        malleable["signature"] = base64.b64encode(raw[:32] + s.to_bytes(32, "little")).decode()
+        exe = "/trusted/openssl"
         for answer in (False, None):
-            with patch.object(ed25519, "_verify_openssl", return_value=answer):
+            with (patch.object(contracts, "_openssl3", return_value=exe),
+                  patch.object(contracts, "_verify_openssl3", return_value=answer) as openssl):
                 self.denied("REJECT_INVALID_SIGNATURE")
-        with patch.object(ed25519, "_openssl", return_value=None):
-            self.denied("REJECT_OPENSSL_REQUIRED")
+                openssl.assert_called_with(exe, ANY, ANY, ANY)
+        with patch.object(contracts, "_openssl3", return_value=exe), patch.object(contracts, "_verify_openssl3", return_value=True):
+            self.assertEqual(self.verify(require_openssl=True), self.record)
+            for envelope in (tampered, malleable):
+                self.denied("REJECT_INVALID_SIGNATURE", envelope)
+        # Stock macOS has only LibreSSL. The strict RFC 8032 check decides alone, unless told otherwise.
+        with patch.object(contracts, "_openssl3", return_value=None), patch.object(contracts, "_verify_openssl3") as openssl:
+            self.assertEqual(self.verify(), self.record)
+            for envelope in (tampered, malleable):
+                self.denied("REJECT_INVALID_SIGNATURE", envelope)
+            self.denied("REJECT_OPENSSL_REQUIRED", require_openssl=True)
+            openssl.assert_not_called()
+        for envelope in (tampered, malleable):  # whatever this machine has
+            self.denied("REJECT_INVALID_SIGNATURE", envelope)
+
+    def test_small_order_key_signs_nothing_without_openssl(self):
+        # The identity point with R = identity and s = 0 passes a lax check for every message.
+        identity = (1).to_bytes(32, "little")
+        key = "ed25519:" + base64.b64encode(identity).decode()
+        self.keys.write_bytes(cases.canonical(dict(schema=KEYS_SCHEMA, keys={"sample": dict(status="active", public_key=key)})))
+        envelope = dict(key_id="sample", admission=self.record, signature=base64.b64encode(identity + bytes(32)).decode())
+        with patch.object(contracts, "_openssl3", return_value=None):
+            self.denied("REJECT_INVALID_SIGNATURE", envelope)
+
+    def test_only_openssl_3_taking_raw_input_cross_checks(self):
+        def answering(version, usage):
+            return lambda argv, **_: subprocess.CompletedProcess(argv, 0, version if argv[1] == "version" else "", usage)
+
+        self.addCleanup(contracts._is_openssl3.cache_clear)
+        for version, usage, found in (("LibreSSL 3.3.6", "-rawin", False), ("OpenSSL 1.1.1w", "-rawin", False),
+                                      ("OpenSSL 3.0.13", "-pubin", False), ("OpenSSL 3.0.13", "-rawin", True)):
+            for path in ("/usr/bin/openssl", None):  # the receiver's choice from PATH, else Homebrew's
+                with (self.subTest(version=version, usage=usage, path=path),
+                      patch.object(ed25519, "_openssl", return_value=path),
+                      patch.object(subprocess, "run", answering(version, usage))):
+                    contracts._is_openssl3.cache_clear()
+                    self.assertEqual(contracts._openssl3(), (path or contracts.OPENSSL3[0]) if found else None)
 
     def test_untrusted_key_and_incomplete_contract(self):
         self.plant(self.record, "REJECT_INVALID_ADMISSION", schema="other", surprise=True)
@@ -183,13 +225,13 @@ class Admission(cases.AdmissionCase):
         self.cut_power("mid write ADMISSION_SEALED.json")
 
     def test_sealing_during_verification_blocks_admission(self):
-        original = ed25519._verify_openssl
+        original = ed25519.verify_pure
 
         def seal_during_check(*args):
             self.interlock("observer_stopped")
             return original(*args)
 
-        with patch.object(ed25519, "_verify_openssl", seal_during_check):
+        with patch.object(ed25519, "verify_pure", seal_during_check):
             self.assertEqual(self.verify()["verdict"], "HALT")
 
     def test_unexpected_evidence_and_missing_observations_fail_closed(self):
@@ -233,6 +275,8 @@ class Admission(cases.AdmissionCase):
         self.prepare("linux")
         payload = cases.canonical(cases.signed(self.record))
         self.assertEqual(self.run_cli(payload), (0, self.record))
+        required = (0, self.record) if contracts._openssl3() else (1, dict(verdict="DENY", reasons=["REJECT_OPENSSL_REQUIRED"]))
+        self.assertEqual(self.run_cli(payload, extra=["--require-openssl"]), required)
         self.assertEqual(self.run_cli(b'{"key_id":"a","key_id":"b"}')[0], 1)
         self.interlock("policy_changed")
         code, result = self.run_cli(payload)

@@ -3,7 +3,9 @@
 Run the verifier from a trusted installation before starting a candidate. Supply a fresh run ID,
 the expected host profile, the actual artifact and the release directory independently of the
 signed evidence. Keep the policy, receiver key store and existing, private receiver state directory
-under operator control outside the release. Use a trusted Python and OpenSSL 3 or newer on PATH.
+under operator control outside the release. Use a trusted Python. Its strict RFC 8032 check
+decides the signature. When OpenSSL 3 or newer is on PATH or in Homebrew's `openssl@3`, it must
+agree too. Add `--require-openssl` to refuse with `REJECT_OPENSSL_REQUIRED` when there is none.
 
 ```sh
 PYTHONPATH=core python3 -m disk_os.local_admission verify --json \

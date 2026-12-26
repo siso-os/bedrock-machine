@@ -13,7 +13,7 @@ from .profile import validate_profile
 
 
 def verify_admission(envelope, *, run: str, host_profile: str, artifact: Path, candidate: Path,
-                     policy: Path, keys: Path, state: Path, now=None):
+                     policy: Path, keys: Path, state: Path, now=None, require_openssl=False):
     """The caller supplies the run, host identity and operator-controlled paths independently."""
     record = {}
     try:
@@ -23,7 +23,7 @@ def verify_admission(envelope, *, run: str, host_profile: str, artifact: Path, c
             outside_candidate(path, candidate)
         if held(state):
             return {"verdict": "HALT", "reasons": ["REJECT_PERSISTENT_HOLD"]}
-        record = authenticated(envelope, keys)
+        record = authenticated(envelope, keys, require_openssl=require_openssl)
         raw = policy.read_bytes()
         expected = dict(run=run, host_profile=host_profile, artifact_sha256=sha256_file(artifact),
                         policy_digest=hashlib.sha256(raw).hexdigest())

@@ -16,7 +16,6 @@ from disk_os.local_admission import (enforce_drift_interlock, inspect_platform, 
                                      verify_admission)
 from disk_os.local_admission.contracts import CHECKS, SCHEMA, canonical
 from disk_os.local_admission.observer import PROBES
-from disk_os.release_receiver import ed25519
 from disk_os.release_receiver.disk import Disk, sha256_file
 from disk_os.release_receiver.state import PAUSE_SCHEMA, stamp
 from disk_os.release_receiver.trust import KEYS_SCHEMA, canonical_bytes, strict_json
@@ -60,17 +59,6 @@ def signed(record):
 
 
 class AdmissionCase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # On macOS /usr/bin/openssl may be LibreSSL. Use Homebrew OpenSSL 3 for this suite.
-        if sys.platform == "darwin":
-            for folder in ("/opt/homebrew/opt/openssl@3/bin", "/usr/local/opt/openssl@3/bin"):
-                if (Path(folder) / "openssl").is_file():
-                    cls.enterClassContext(patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]))
-                    ed25519._openssl.cache_clear()
-                    cls.addClassCleanup(ed25519._openssl.cache_clear)
-                    break
-
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.state, self.candidate = self.root / "state", self.root / "release"
@@ -118,10 +106,10 @@ class AdmissionCase(unittest.TestCase):
             with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
                 self.denied(reason)
 
-    def run_cli(self, payload, root=ROOT):
+    def run_cli(self, payload, root=ROOT, extra=()):
         path = self.root / "signed.json"
         path.write_bytes(payload)
-        args = [sys.executable, "-m", "disk_os.local_admission", "verify", "--json", "--admission", str(path)]
+        args = [sys.executable, "-m", "disk_os.local_admission", "verify", "--json", "--admission", str(path), *extra]
         for key, value in self.kwargs.items():
             args.extend(["--" + key.replace("_", "-"), str(value)])
         result = subprocess.run(args, cwd=root, capture_output=True, timeout=15,

@@ -15,12 +15,14 @@ def main(argv=None):
     parser.add_argument("--host-profile", required=True)
     for name in ("artifact", "candidate", "policy", "keys", "state"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--require-openssl", action="store_true", help="refuse without OpenSSL 3 or newer")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         envelope = strict_json(args.admission.read_bytes())
         result = verify_admission(envelope, run=args.run, host_profile=args.host_profile, artifact=args.artifact,
-                                  candidate=args.candidate, policy=args.policy, keys=args.keys, state=args.state)
+                                  candidate=args.candidate, policy=args.policy, keys=args.keys, state=args.state,
+                                  require_openssl=args.require_openssl)
     except (OSError, ValueError, RecursionError):
         result = {"verdict": "DENY", "reasons": ["REJECT_INVALID_ADMISSION"]}
     print(canonical(result).decode() if args.json else " ".join([result["verdict"], *result["reasons"]]))

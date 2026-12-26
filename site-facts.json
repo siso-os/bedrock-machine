@@ -14,7 +14,7 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 826,
+    "tests": 828,
     "testFiles": 63,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
@@ -38,8 +38,8 @@
       "ubuntu-latest",
       "macos-latest"
     ],
-    "total_tests": 826,
-    "shared_tests": 779,
+    "total_tests": 828,
+    "shared_tests": 781,
     "linux_only_tests": 22,
     "macos_only_tests": 25
   },
