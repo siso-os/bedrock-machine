@@ -40,6 +40,20 @@ BUGS = (  # what is broken, file, text to find, text to put there, the test that
     ("a release with no way back installs unasked", "engine.py", "if why and auto_rollback and not allow_breaking_stop:", "if False:",
      "Data.test_a_breaking_release_needs_a_person_first_and_stops_instead_of_going_back"),
 )
+ENROLL_BUGS = (  # planted sequence-monotonicity faults in ops/client_enroll.py
+    ("a failed client-enroll frees its sequence number on rollback", "client_enroll.py",
+     '"highest_sequence": burned_highest,  # monotonic: failed release burns its sequence',
+     '"highest_sequence": previous_sequence if restored_version else 0,',
+     "TestClientEnrollAndHealth.test_failed_and_rolled_back_releases_burn_sequence_monotonically"),
+    ("a crashed client-enroll frees its sequence number on PENDING recovery", "client_enroll.py",
+     '"highest_sequence": burned_highest,  # monotonic: interrupted activation burns its sequence',
+     '"highest_sequence": restored_sequence,',
+     "TestClientEnrollAndHealth.test_failed_and_rolled_back_releases_burn_sequence_monotonically"),
+    ("a manual client-enroll rollback frees its sequence number", "client_enroll.py",
+     '"highest_sequence": burned_highest,  # monotonic: manual rollback never frees a sequence',
+     '"highest_sequence": restored_seq,',
+     "TestClientEnrollAndHealth.test_failed_and_rolled_back_releases_burn_sequence_monotonically"),
+)
 
 
 def outcome(bug) -> str:
@@ -61,6 +75,23 @@ def outcome(bug) -> str:
         return ("passed" if run.returncode == 0 else "failed") if ran else run.stderr[-600:]
 
 
+def enroll_outcome(bug) -> str:
+    _, name, old, new, test = bug
+    with tempfile.TemporaryDirectory() as tmp:
+        for part in ("ops", "bin", "tests"):
+            shutil.copytree(ROOT / part, Path(tmp, part), ignore=shutil.ignore_patterns("__pycache__"))
+        file = Path(tmp, "ops", name)
+        text = file.read_text()
+        if old and not text.count(old):
+            return "the text to change is gone"
+        file.write_text(text.replace(old, new) if old else text)
+        env = {**os.environ, "PYTHONPATH": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+        run = subprocess.run([sys.executable, "-m", "unittest", f"tests.test_client_enroll.{test}"], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=300)
+        ran = "Ran 1 test" in run.stderr and "Error: module" not in run.stderr and "_FailedTest" not in run.stderr
+        return ("passed" if run.returncode == 0 else "failed") if ran else run.stderr[-600:]
+
+
 class PlantedBugs(unittest.TestCase):
     def test_every_bug_is_noticed(self) -> None:
         with ThreadPoolExecutor(4) as pool:
@@ -72,6 +103,19 @@ class PlantedBugs(unittest.TestCase):
         clean = [("", bug[1], "", "", bug[4]) for bug in BUGS]
         with ThreadPoolExecutor(4) as pool:
             for bug, got in zip(BUGS, pool.map(outcome, clean)):
+                with self.subTest(bug[4]):
+                    self.assertEqual(got, "passed")
+
+    def test_every_enroll_bug_is_noticed(self) -> None:
+        with ThreadPoolExecutor(4) as pool:
+            for bug, got in zip(ENROLL_BUGS, pool.map(enroll_outcome, ENROLL_BUGS)):
+                with self.subTest(bug[0]):
+                    self.assertEqual(got, "failed")
+
+    def test_enroll_tests_pass_without_a_bug(self) -> None:
+        clean = [("", bug[1], "", "", bug[4]) for bug in ENROLL_BUGS]
+        with ThreadPoolExecutor(4) as pool:
+            for bug, got in zip(ENROLL_BUGS, pool.map(enroll_outcome, clean)):
                 with self.subTest(bug[4]):
                     self.assertEqual(got, "passed")
 

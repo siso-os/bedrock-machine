@@ -1,0 +1,14 @@
+{
+  "schema": "siso.bedrock-machine-timings/1",
+  "measured_at": "2026-12-26T15:00:53Z",
+  "measured_on_commit": "099bfd65f9c96c65aeaa3a7f3e60b484e34a8fd5",
+  "platform": "darwin/x86_64",
+  "python": "3.12",
+  "sandbox": "disposable tempdir (no host mutation)",
+  "measurements_ms": {
+    "quarantine_undo_ms": 15.17,
+    "client_health_collect_ms": 551.6,
+    "release_receive_status_ms": 1412.5,
+    "disk_doctor_sandbox_ms": 5975.7
+  }
+}

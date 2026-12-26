@@ -497,7 +497,7 @@ class TestClientEnrollAndHealth(unittest.TestCase):
         self.assertTrue((self.install_root / data["quarantined_path"]).is_dir())
         self.assertFalse((self.install_root / "PENDING").exists())
 
-        # Re-enrolling the quarantined version name is refused.
+        # Re-enrolling the failed sequence (2) is refused because sequence numbers are burned monotonically.
         r_retry = self._run_enroll(
             "--profile", self.profile,
             "--manifest", str(m_b),
@@ -506,7 +506,188 @@ class TestClientEnrollAndHealth(unittest.TestCase):
             "--json",
         )
         self.assertNotEqual(r_retry.returncode, 0)
-        self.assertEqual(json.loads(r_retry.stdout)["error"], "version_quarantined")
+        self.assertEqual(json.loads(r_retry.stdout)["error"], "unauthorized_downgrade")
+
+        # Re-enrolling the quarantined version name even under a higher sequence (3) is still refused.
+        m_b_higher, _ = self._build_release_bundle("rel-b-higher", "1.1.0", 3, health_exit=0)
+        r_retry_q = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m_b_higher),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(r_retry_q.returncode, 0)
+        self.assertEqual(json.loads(r_retry_q.stdout)["error"], "version_quarantined")
+
+    def test_failed_and_rolled_back_releases_burn_sequence_monotonically(self):
+        """A failed install, PENDING crash recovery, or manual rollback never frees a sequence for replay."""
+        # 1. Failed health check burns sequence 5 even after auto-rollback to sequence 1.
+        m1, _ = self._build_release_bundle("mono-1", "1.0.0", 1, health_exit=0)
+        m5_bad, _ = self._build_release_bundle("mono-5-bad", "2.0.0", 5, health_exit=9)
+        m5_other, _ = self._build_release_bundle("mono-5-other", "2.0.1", 5, health_exit=0)
+        m4_other, _ = self._build_release_bundle("mono-4-other", "1.9.0", 4, health_exit=0)
+
+        r1 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m1),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+
+        r5 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m5_bad),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(r5.returncode, 0)
+        self.assertEqual(json.loads(r5.stdout)["action"], "rolled_back")
+        state = json.loads((self.install_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["active_sequence"], 1)
+        self.assertEqual(state["highest_sequence"], 5)
+
+        # Replay of sequence 5 (under a different version name) or sequence 4 is refused.
+        for label, bad_manifest in (("same-seq-other-version", m5_other), ("lower-seq", m4_other)):
+            with self.subTest(case=label):
+                p = self._run_enroll(
+                    "--profile", self.profile,
+                    "--manifest", str(bad_manifest),
+                    "--pubkey", str(self.pubkey_pem),
+                    "--install-root", str(self.install_root),
+                    "--json",
+                )
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(json.loads(p.stdout)["error"], "unauthorized_downgrade")
+
+        # Lowering or deleting state.json does not free sequence 5 because journal.jsonl preserves it.
+        (self.install_root / "state.json").write_text(
+            json.dumps({**state, "highest_sequence": 1}), encoding="utf-8"
+        )
+        p_tampered = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m5_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(p_tampered.returncode, 0)
+        self.assertEqual(json.loads(p_tampered.stdout)["error"], "unauthorized_downgrade")
+
+        (self.install_root / "state.json").unlink()
+        p_missing = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m5_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(p_missing.returncode, 0)
+        self.assertEqual(json.loads(p_missing.stdout)["error"], "unauthorized_downgrade")
+
+        # 2. Interrupted activation (PENDING sentinel) burns its target_sequence (7) monotonically.
+        crashed_dir = self.install_root / "releases" / "2.1.0"
+        crashed_dir.mkdir(parents=True)
+        (self.install_root / "current").unlink()
+        os.symlink("releases/2.1.0", self.install_root / "current")
+        os.symlink("releases/1.0.0", self.install_root / "previous")
+        (self.install_root / "PENDING").write_text(
+            json.dumps({
+                "target_version": "2.1.0",
+                "target_sequence": 7,
+                "previous_version": "1.0.0",
+                "previous_sequence": 1,
+                "started_at": "2026-12-26T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        m7_other, _ = self._build_release_bundle("mono-7-other", "2.1.1", 7, health_exit=0)
+        r_rec = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m7_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(r_rec.returncode, 0)
+        self.assertEqual(json.loads(r_rec.stdout)["action"], "pending_recovered")
+        state_after_rec = json.loads((self.install_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_rec["active_sequence"], 1)
+        self.assertEqual(state_after_rec["highest_sequence"], 7)
+        p7 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m7_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(p7.returncode, 0)
+        self.assertEqual(json.loads(p7.stdout)["error"], "unauthorized_downgrade")
+
+        # 3. Manual rollback from sequence 8 to sequence 1 preserves highest_sequence == 8.
+        m8, _ = self._build_release_bundle("mono-8", "3.0.0", 8, health_exit=0)
+        r8 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m8),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertEqual(r8.returncode, 0, r8.stdout + r8.stderr)
+        rb = self._run_enroll("--install-root", str(self.install_root), "--rollback", "--json")
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        state_after_rb = json.loads((self.install_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_after_rb["active_sequence"], 1)
+        self.assertEqual(state_after_rb["highest_sequence"], 8)
+        m8_other, _ = self._build_release_bundle("mono-8-other", "3.0.1", 8, health_exit=0)
+        p8 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m8_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertNotEqual(p8.returncode, 0)
+        self.assertEqual(json.loads(p8.stdout)["error"], "unauthorized_downgrade")
+
+        # 4. Strictly higher sequence (9) succeeds cleanly.
+        m9, _ = self._build_release_bundle("mono-9", "3.1.0", 9, health_exit=0)
+        r9 = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m9),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(self.install_root),
+            "--json",
+        )
+        self.assertEqual(r9.returncode, 0, r9.stdout + r9.stderr)
+        self.assertEqual(os.readlink(self.install_root / "current"), "releases/3.1.0")
+
+        # 5. Failed first install on a fresh root still burns its sequence (3).
+        fresh_root = self.tmp / "fresh-node"
+        m3_bad, _ = self._build_release_bundle("mono-first-bad", "0.1.0", 3, health_exit=5)
+        m3_other, _ = self._build_release_bundle("mono-first-other", "0.1.1", 3, health_exit=0)
+        r_first = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m3_bad),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(fresh_root),
+            "--json",
+        )
+        self.assertNotEqual(r_first.returncode, 0)
+        fresh_state = json.loads((fresh_root / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(fresh_state["highest_sequence"], 3)
+        r_first_replay = self._run_enroll(
+            "--profile", self.profile,
+            "--manifest", str(m3_other),
+            "--pubkey", str(self.pubkey_pem),
+            "--install-root", str(fresh_root),
+            "--json",
+        )
+        self.assertNotEqual(r_first_replay.returncode, 0)
+        self.assertEqual(json.loads(r_first_replay.stdout)["error"], "unauthorized_downgrade")
 
     # --- 6. Simulated crash mid-activation (PENDING sentinel) auto-recovers to A ---
     def test_pending_sentinel_crash_auto_recovers_to_a(self):
