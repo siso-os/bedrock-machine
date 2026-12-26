@@ -6,6 +6,7 @@ not exist on the other system: a launchd unit, a Btrfs ioctl. A missing tool is 
 from __future__ import annotations
 
 import sys
+import unittest
 
 
 def only_on(condition: bool):
@@ -16,7 +17,8 @@ def only_on(condition: bool):
         for name in names:
             parts = (item.__module__.split(".")[-1], item.__qualname__, name)
             print("not for this machine:", ".".join(filter(None, parts)), file=sys.stderr)
-        return None
+        # An empty class, so that a run that asks for it by name still finds it.
+        return type(item.__name__, (unittest.TestCase,), {}) if isinstance(item, type) else None
     return mark
 
 

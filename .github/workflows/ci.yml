@@ -55,7 +55,7 @@ jobs:
           truncate -s 8G "$RUNNER_TEMP/disk.img"
           mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
           sudo mkdir /mnt/work
-          sudo mount -o loop "$RUNNER_TEMP/disk.img" /mnt/work
+          sudo mount -o loop,user_subvol_rm_allowed "$RUNNER_TEMP/disk.img" /mnt/work
           sudo chown "$USER" /mnt/work
           echo "TMPDIR=/mnt/work" >> "$GITHUB_ENV"
       - name: Every test

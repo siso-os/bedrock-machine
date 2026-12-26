@@ -568,7 +568,7 @@ def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[boo
                 text=True,
                 timeout=2.0,
             )
-            if r.returncode == 1 and not r.stdout.strip():
+            if r.returncode == 1 and not r.stdout.strip() and not r.stderr.strip():
                 return (True, [])
             # lsof also exits 1 when it lists a holder of one file and another file is simply not open.
             if r.returncode == 0 or (r.returncode == 1 and not r.stderr.strip()):

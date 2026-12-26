@@ -32,6 +32,9 @@ cleaned in `sacred_paths`**, above all if you come from `siso-disk-os`, whose de
 `core/native` holds two optional C programs that make scans faster and Linux file moves safer. They are compiled on the machine when a
 compiler is there. Without one, Python does the reading.
 
+On a Btrfs disk `spaces.py` makes each folder a subvolume. Linux lets a normal user delete one only when the disk is mounted with
+`user_subvol_rm_allowed`. Without that option, or root, an expired space stays in quarantine and the command ends with an error.
+
 ## The release receiver: `core/disk_os/release_receiver`
 
 It checks a signature, backs up the database, migrates a copy, swaps one link, checks health, and goes back if that is safe. If it cannot

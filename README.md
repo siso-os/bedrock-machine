@@ -66,8 +66,8 @@ It has been tested by cutting the install off at every disk write. It has not be
 python3 tests/run.py
 ```
 
-This needs git, [gitleaks](https://github.com/gitleaks/gitleaks) and a C compiler; on Linux also restic and a Btrfs folder as `TMPDIR`
-([ci.yml](.github/workflows/ci.yml) makes one). A skipped test fails the run. Tests that exist only for the other operating system are listed by name.
+This needs git, [gitleaks](https://github.com/gitleaks/gitleaks) and a C compiler; on Linux also restic and a Btrfs folder as `TMPDIR`,
+mounted with `user_subvol_rm_allowed` ([ci.yml](.github/workflows/ci.yml) makes one). A skipped test fails the run. Tests that exist only for the other operating system are listed by name.
 
 ## The family
 

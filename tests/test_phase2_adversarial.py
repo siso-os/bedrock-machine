@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tests.only_on import LINUX
 from disk_os.archive import ArchiveError, archive_git_ref, vault_offload_restic
@@ -69,6 +70,10 @@ class Phase2AdversarialTests(unittest.TestCase):
             worktree_roots=(self.lanes,),
         )
         ensure_fs_helper()
+        # An empty pin register: without one nothing may move. test_v31_move_guard.py tests the register itself.
+        pins = mock.patch.dict(os.environ, SISO_MOVE_GUARD_DECISIONS=os.devnull)
+        pins.start()
+        self.addCleanup(pins.stop)
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)

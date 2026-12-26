@@ -12,6 +12,8 @@ from unittest import mock
 
 from disk_os import kernels
 
+ISDIR = os.path.isdir
+
 
 class OpenDatabase(unittest.TestCase):
     def ask(self, code: int, out: str = "", err: str = ""):
@@ -21,7 +23,9 @@ class OpenDatabase(unittest.TestCase):
                 pass
             os.chmod(db, 0o600)
             answer = subprocess.CompletedProcess([], code, out, err)
+            # A Mac has no /proc. Hidden here, so that this runs on Linux too.
             with mock.patch.object(kernels.platform, "system", return_value="Darwin"), \
+                 mock.patch.object(kernels.os.path, "isdir", lambda p: p != "/proc" and ISDIR(p)), \
                  mock.patch.object(kernels.subprocess, "run", return_value=answer):
                 return kernels._open_holders_for_sqlite(db, os.lstat(db))
 
@@ -34,6 +38,7 @@ class OpenDatabase(unittest.TestCase):
         self.assertEqual(self.ask(1), (True, []))
 
     def test_an_error_is_never_a_yes(self) -> None:
+        self.assertEqual(self.ask(1, "", "lsof: cannot read"), (False, ["lsof-rc:1"]))
         self.assertEqual(self.ask(1, f"p{os.getpid()}\n", "lsof: cannot read"), (False, ["lsof-rc:1"]))
         self.assertEqual(self.ask(2, f"p{os.getpid()}\n"), (False, ["lsof-rc:2"]))
 
