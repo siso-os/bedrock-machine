@@ -4,11 +4,11 @@
   "domain": "bedrock-machine",
   "siteUrl": "https://bedrock-machine.sisolabs.space/",
   "version": "5.1.0",
-  "commit": "c6b898ceeb4c39050f8773584cf3aacca975b4d9",
-  "generatedAt": "2026-12-26T14:32:39Z",
+  "commit": "60333f3607c382cfede94501fda24e4417488dbc",
+  "generatedAt": "2026-12-26T14:39:58Z",
   "license": "MIT",
   "counts": {
-    "tests": 751,
+    "tests": 752,
     "plantedBugs": 11,
     "commands": 9,
     "runtimeDependencies": 0
@@ -18,7 +18,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 58,
-      "lines": 33982
+      "lines": 34000
     },
     {
       "name": "release-receiver",
