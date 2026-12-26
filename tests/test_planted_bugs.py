@@ -56,6 +56,59 @@ ENROLL_BUGS = (  # planted sequence-monotonicity faults in ops/client_enroll.py
 )
 
 
+PG_BUGS = (
+    ("post-base WAL goes unchecked", "pg_recovery/physical.py", "for name in expected:", "for name in ():",
+     "test_pg_recovery.Recovery.test_missing_truncated_or_corrupt_wal"),
+    ("a different timeline is accepted", "pg_recovery/physical.py", 'or ranges[0]["Timeline"] != timeline', "",
+     "test_pg_recovery.Recovery.test_wrong_timeline_or_system"),
+    ("a missing object version is silently defaulted", "pg_recovery/proof.py", 'if kind == "objects":',
+     'if kind == "objects":\n                info.setdefault("version", "v1")',
+     "test_pg_recovery.Protocol.test_missing_object_version"),
+    ("the replayed payload is ignored", "pg_recovery/physical.py", "if actual != payload.hex():", "if False:",
+     "test_pg_recovery.Recovery.test_replay_rejects_different_post_base_payload"),
+    ("the SQLite receiver takes a cluster", "release_receiver/engine.py", 'if any((folder / "PG_VERSION")',
+     'if False and any((folder / "PG_VERSION")', "test_erp_switch.Profile.test_postgres_is_never_a_sqlite_path"),
+    ("plan and artifact bindings are ignored", "erp_switch/contract.py", "or not expected.items() <= descriptor.items()", "",
+     "test_erp_switch.Switch.test_digest_swaps_stale_receipts_and_migration_are_refused_before_hooks"),
+    ("a due job is accepted during read-only probing", "erp_switch/contract.py", "job_leases=0",
+     'job_leases=answer.get("job_leases")', "test_erp_switch.Switch.test_due_job_rejects_probe_before_open"),
+    ("opening writers is recorded as safe until acknowledged", "erp_switch/supervisor.py", "possible_writes=True",
+     'possible_writes=rec["previous"] is None', "test_erp_switch.Switch.test_intent_without_ack_already_reserves_an_epoch"),
+    ("reversal reuses the writer epoch", "erp_switch/supervisor.py", '+ int(rec["possible_writes"])', "+ 0",
+     "test_erp_switch.Switch.test_post_acknowledgement_reversal_preserves_bytes"),
+    ("reversal loses acknowledged rows", "erp_switch/supervisor.py", 'self._save(rec, "REVERSED", writer_epoch=epoch)',
+     """self._save(rec, "REVERSED", writer_epoch=epoch)
+            self.pg.sql("SET bedrock.writer_epoch='3'; SET bedrock.release_id='1.0.0-seq1'; DELETE FROM public.items WHERE id=42")""",
+     "test_erp_switch.Switch.test_post_acknowledgement_reversal_preserves_bytes"),
+    ("an incompatible reader is reopened", "erp_switch/supervisor.py",
+     'or rec["descriptor"]["old_reader_compatible"] is not True', "",
+     "test_erp_switch.Switch.test_incompatible_halts_after_intent_and_after_ack"),
+    ("a reconnect can present the old epoch", "erp_switch/control.py",
+     "OR grant_row.writer_epoch::text IS DISTINCT FROM current_setting('bedrock.writer_epoch', true)", "",
+     "test_erp_switch.Switch.test_stale_session_and_reconnect_are_fenced"),
+)
+
+
+def pg_outcome(bug):
+    """Require an assertion failure in the named test. Setup or subprocess errors do not kill a mutant."""
+    _, name, old, new, test = bug
+    with tempfile.TemporaryDirectory() as tmp:
+        for part in ("core", "tests"):
+            shutil.copytree(ROOT / part, Path(tmp, part), ignore=shutil.ignore_patterns("__pycache__"))
+        file = Path(tmp, "core/disk_os", name)
+        text = file.read_text()
+        if text.count(old) != 1:
+            return "mutation site missing or ambiguous"
+        file.write_text(text.replace(old, new))
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(Path(tmp, "core")), tmp)), "PYTHONDONTWRITEBYTECODE": "1"}
+        run = subprocess.run([sys.executable, "-m", "unittest", f"tests.{test}"], cwd=tmp, env=env,
+                             capture_output=True, text=True, timeout=300)
+        if (run.returncode == 1 and "Ran 1 test " in run.stderr and "FAILED (failures=" in run.stderr
+                and "AssertionError" in run.stderr and "errors=" not in run.stderr and "skipped=" not in run.stderr):
+            return "failed"
+        return run.stderr[-900:]
+
+
 def outcome(bug) -> str:
     _, name, old, new, test = bug
     with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +146,13 @@ def enroll_outcome(bug) -> str:
 
 
 class PlantedBugs(unittest.TestCase):
+    def test_postgres_guards_catch_each_mutation(self):
+        with ThreadPoolExecutor(2) as pool:
+            for bug, got in zip(PG_BUGS, pool.map(pg_outcome, PG_BUGS)):
+                with self.subTest(bug[0]):
+                    self.assertEqual(got, "failed")
+
+
     def test_every_bug_is_noticed(self) -> None:
         with ThreadPoolExecutor(4) as pool:
             for bug, got in zip(BUGS, pool.map(outcome, BUGS)):

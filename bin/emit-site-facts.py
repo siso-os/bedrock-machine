@@ -88,13 +88,13 @@ def _test_parity() -> dict[str, Any]:
 
 
 def _planted_counts() -> dict[str, int]:
-    """Count planted receiver and enrolment bugs directly from tests/test_planted_bugs.py AST."""
+    """Count planted receiver, PostgreSQL and enrolment bugs directly from tests/test_planted_bugs.py AST."""
     tree = ast.parse((ROOT / "tests/test_planted_bugs.py").read_text(encoding="utf-8"))
     found: dict[str, int] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target = node.targets[0].id
-            if target in ("BUGS", "ENROLL_BUGS") and isinstance(node.value, (ast.Tuple, ast.List)):
+            if target in ("BUGS", "ENROLL_BUGS", "PG_BUGS") and isinstance(node.value, (ast.Tuple, ast.List)):
                 found[target] = len(node.value.elts)
     if "BUGS" not in found:
         raise SystemExit("no BUGS in tests/test_planted_bugs.py")
@@ -103,7 +103,8 @@ def _planted_counts() -> dict[str, int]:
     return {
         "plantedReceiverBugs": receiver,
         "plantedEnrollBugs": enroll,
-        "plantedBugs": receiver + enroll,
+        "plantedPostgresBugs": found["PG_BUGS"],
+        "plantedBugs": receiver + enroll + found["PG_BUGS"],
     }
 
 
@@ -348,6 +349,7 @@ def facts() -> dict[str, Any]:
             "testFiles": parity["test_files"],
             "plantedReceiverBugs": planted["plantedReceiverBugs"],
             "plantedEnrollBugs": planted["plantedEnrollBugs"],
+            "plantedPostgresBugs": planted["plantedPostgresBugs"],
             "plantedBugs": planted["plantedBugs"],
             "commands": len(commands),
             "runtimeDependencies": len(ext_imports),
@@ -383,6 +385,15 @@ def facts() -> dict[str, Any]:
                 "files": len(list(receiver.glob("*.py"))),
                 "lines": _lines(receiver.glob("*.py")),
             },
+            *[
+                {
+                    "name": name.replace("_", "-"),
+                    "path": f"core/disk_os/{name}",
+                    "files": len(list((engine / name).glob("*.py"))),
+                    "lines": _lines((engine / name).glob("*.py")),
+                }
+                for name in ("pg_recovery", "erp_switch")
+            ],
             {
                 "name": "native",
                 "path": "core/native",
