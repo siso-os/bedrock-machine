@@ -1,0 +1,67 @@
+# Architecture
+
+Bedrock Machine is what a machine needs to stay up and to change safely. It is one of the two kernels of Bedrock: the other,
+[`bedrock`](https://github.com/siso-os/bedrock), proves that code is right before it ships. This one looks after the machine it ships to.
+
+## Folders
+
+```text
+core/      disk, memory and release code      uses nothing else here
+ops/       tools for one host task            may use core
+bin/       the commands                       may use core and ops
+tests/     every check, and planted faults    may use all three
+docs/      how it works and why
+_archive/  retired code                       nothing may use it
+```
+
+[layers.json](../layers.json) holds these rules and [tests/test_boundary.py](../tests/test_boundary.py) checks them on every push.
+
+## The disk and memory engine: `core/disk_os`
+
+- **Reading.** `pressure.py` and `capacity.py` read the disk, memory, swap and processors. `fleet.py` turns the reading into a band: OK,
+  WARN, HIGH, CRIT or EMERG. A probe that fails reports "unknown", never "fine".
+- **Guarding.** `gate.py` lets as many heavy jobs start as fit in memory. `spaces.py` gives a command a folder of its own that is removed
+  afterwards. `move_guard.py` refuses to move a folder that others depend on.
+- **Cleaning.** `autopilot.py` removes what can be rebuilt. Before that it checks for unsaved work, open files, running services and leases.
+  When one of those checks cannot answer, the folder stays.
+- **Policy.** `policy.json` on the machine names what may be cleaned and what never may (`sacred_paths`). Without that file nothing is deleted.
+
+Only `~/.siso/userdata`, `~/.siso/backups` and system folders are protected by name. **Put every other folder that must never be
+cleaned in `sacred_paths`**, above all if you come from `siso-disk-os`, whose defaults also named the folders of some desktop applications.
+
+`core/native` holds two optional C programs that make scans faster and Linux file moves safer. They are compiled on the machine when a
+compiler is there. Without one, Python does the reading.
+
+## The release receiver: `core/disk_os/release_receiver`
+
+It checks a signature, backs up the database, migrates a copy, swaps one link, checks health, and goes back if that is safe. If it cannot
+prove that, it stops for a person. [RELEASE-RECEIVER.md](RELEASE-RECEIVER.md) has the details.
+
+## Two ways to install a release
+
+| | `siso-release-receive` | `siso-client-enroll` |
+|---|---|---|
+| Use it for | Any app that keeps data | A tool with no data of its own |
+| Database and library | Backed up, migrated on a copy, restored if needed | Not looked at |
+| Keys | Several, with rotation and revocation | One |
+| Number of a failed release | Used up for good | Free again after going back. The failed version name stays blocked |
+| Source | Fetches from several places | A folder already on the machine |
+
+Use the receiver when in doubt.
+
+## No coding agent
+
+A client's machine runs this with no coding agent installed. The boundary test looks for agent names and folders in `core/`, `ops/` and
+`bin/` and fails on any of them. The parts of `siso-disk-os` that serve agents stayed behind; [SOURCES.json](../SOURCES.json) lists each
+one and why.
+
+## How it fits with the others
+
+| Repository | On a client's machine? | What it does with this one |
+|---|---|---|
+| [`bedrock`](https://github.com/siso-os/bedrock) | The small parts it needs | Proves the code that this one later installs |
+| [`agency-os`](https://github.com/siso-os/agency-os) | Yes | The product this one installs, backs up and keeps running |
+| [`agent-os`](https://github.com/siso-os/agent-os) | Never | Runs coding agents on our own machines |
+| [`great-library`](https://github.com/siso-os/great-library) | Never needed | Read while building |
+
+Why it is a repository of its own: [decision 0001](decisions/0001-bedrock-machine-kernel.md).

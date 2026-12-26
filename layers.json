@@ -1,0 +1,13 @@
+{
+  "schema": "siso.layers/1",
+  "about": "What each folder may use. tests/test_boundary.py fails on any other edge.",
+  "maxFolders": 6,
+  "layers": {
+    "core": { "mayUse": [], "holds": "Disk, memory and release code. Python standard library only." },
+    "ops": { "mayUse": ["core"], "holds": "Host tools: enrolment, health, VM memory, safe moves, timeouts." },
+    "bin": { "mayUse": ["core", "ops"], "holds": "Commands. Each one starts code from core or ops." },
+    "tests": { "mayUse": ["core", "ops", "bin"], "holds": "Every check, and the planted faults that prove the checks work." },
+    "docs": { "mayUse": [], "holds": "How it works and why." },
+    "_archive": { "mayUse": [], "forbidden": true, "holds": "Retired code. Nothing may use it." }
+  }
+}

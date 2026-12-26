@@ -1,0 +1,3 @@
+#!/bin/sh
+# Entrypoint for ops/can-move, also through a symlink.
+exec "$(dirname "$(readlink -f "$0")")/../ops/can-move" "$@"

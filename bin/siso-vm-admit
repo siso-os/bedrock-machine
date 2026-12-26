@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Entrypoint for ops/vm_admit.py."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "ops"))
+from vm_admit import main  # noqa: E402
+
+sys.exit(main())

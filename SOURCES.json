@@ -1,0 +1,818 @@
+{
+  "schema": "siso.sources/1",
+  "about": "Where every file came from. copied: byte for byte. parameterized: changed on the way in, as described. pointer: not here yet, only where it lives.",
+  "sources": [
+    {
+      "name": "siso-disk-os",
+      "repo": "https://github.com/siso-os/siso-disk-os",
+      "commit": "af3cf04c382a18fa87c9070758683e59388e1231",
+      "date": "2026-12-26",
+      "license": "MIT",
+      "mode": "parameterized",
+      "files": [
+        {
+          "from": "disk_os/__init__.py",
+          "to": "core/disk_os/__init__.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/apfs.py",
+          "to": "core/disk_os/apfs.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/archive.py",
+          "to": "core/disk_os/archive.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/atlas.py",
+          "to": "core/disk_os/atlas.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/autopilot.py",
+          "to": "core/disk_os/autopilot.py",
+          "mode": "parameterized",
+          "change": "zone cleanup removed"
+        },
+        {
+          "from": "disk_os/btrfs.py",
+          "to": "core/disk_os/btrfs.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/capacity.py",
+          "to": "core/disk_os/capacity.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/catalog.py",
+          "to": "core/disk_os/catalog.py",
+          "mode": "parameterized",
+          "change": "app-specific folder names replaced by neutral ones"
+        },
+        {
+          "from": "disk_os/claims.py",
+          "to": "core/disk_os/claims.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/cli.py",
+          "to": "core/disk_os/cli.py",
+          "mode": "parameterized",
+          "change": "inject and mcp commands removed; new layout"
+        },
+        {
+          "from": "disk_os/clones.py",
+          "to": "core/disk_os/clones.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/compress.py",
+          "to": "core/disk_os/compress.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/core_reset.py",
+          "to": "core/disk_os/core_reset.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/dedupe.py",
+          "to": "core/disk_os/dedupe.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/doctor_fix.py",
+          "to": "core/disk_os/doctor_fix.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/dup_repos.py",
+          "to": "core/disk_os/dup_repos.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/ephemeral.py",
+          "to": "core/disk_os/ephemeral.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/fingerprint.py",
+          "to": "core/disk_os/fingerprint.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/finished.py",
+          "to": "core/disk_os/finished.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/fleet.py",
+          "to": "core/disk_os/fleet.py",
+          "mode": "parameterized",
+          "change": "new layout; app-specific folders removed from the default profiles"
+        },
+        {
+          "from": "disk_os/fleet_plane.py",
+          "to": "core/disk_os/fleet_plane.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/fs_ops.py",
+          "to": "core/disk_os/fs_ops.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/gate.py",
+          "to": "core/disk_os/gate.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/holders.py",
+          "to": "core/disk_os/holders.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/house.py",
+          "to": "core/disk_os/house.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "disk_os/hud.py",
+          "to": "core/disk_os/hud.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/kernels.py",
+          "to": "core/disk_os/kernels.py",
+          "mode": "parameterized",
+          "change": "fixed for macOS: APFS was never recognised, because df -T prints no type there, and an open-file check misread lsof exit code 1"
+        },
+        {
+          "from": "disk_os/leases.py",
+          "to": "core/disk_os/leases.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/move_guard.py",
+          "to": "core/disk_os/move_guard.py",
+          "mode": "parameterized",
+          "change": "pin register and roots are neutral defaults, set by SISO_MOVE_GUARD_DECISIONS and SISO_MOVE_GUARD_ROOTS"
+        },
+        {
+          "from": "disk_os/mutator.py",
+          "to": "core/disk_os/mutator.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/native_fast.py",
+          "to": "core/disk_os/native_fast.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/optimize_audit.py",
+          "to": "core/disk_os/optimize_audit.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/packs.py",
+          "to": "core/disk_os/packs.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/policy.py",
+          "to": "core/disk_os/policy.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/pressure.py",
+          "to": "core/disk_os/pressure.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/probe.py",
+          "to": "core/disk_os/probe.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/propose.py",
+          "to": "core/disk_os/propose.py",
+          "mode": "parameterized",
+          "change": "neutral session names"
+        },
+        {
+          "from": "disk_os/reapers.py",
+          "to": "core/disk_os/reapers.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/redact.py",
+          "to": "core/disk_os/redact.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release.py",
+          "to": "core/disk_os/release.py",
+          "mode": "parameterized",
+          "change": "new layout; file list without the parts left out"
+        },
+        {
+          "from": "disk_os/release_receiver/__init__.py",
+          "to": "core/disk_os/release_receiver/__init__.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/archive.py",
+          "to": "core/disk_os/release_receiver/archive.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/cli.py",
+          "to": "core/disk_os/release_receiver/cli.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/database.py",
+          "to": "core/disk_os/release_receiver/database.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/disk.py",
+          "to": "core/disk_os/release_receiver/disk.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/ed25519.py",
+          "to": "core/disk_os/release_receiver/ed25519.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/engine.py",
+          "to": "core/disk_os/release_receiver/engine.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/errors.py",
+          "to": "core/disk_os/release_receiver/errors.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/fetch.py",
+          "to": "core/disk_os/release_receiver/fetch.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/library.py",
+          "to": "core/disk_os/release_receiver/library.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/state.py",
+          "to": "core/disk_os/release_receiver/state.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/release_receiver/trust.py",
+          "to": "core/disk_os/release_receiver/trust.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/router.py",
+          "to": "core/disk_os/router.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/saves.py",
+          "to": "core/disk_os/saves.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/scanner.py",
+          "to": "core/disk_os/scanner.py",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "disk_os/scratch.py",
+          "to": "core/disk_os/scratch.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/seeds.py",
+          "to": "core/disk_os/seeds.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/share.py",
+          "to": "core/disk_os/share.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "disk_os/sight.py",
+          "to": "core/disk_os/sight.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/spaces.py",
+          "to": "core/disk_os/spaces.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/telemetry.py",
+          "to": "core/disk_os/telemetry.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/thin.py",
+          "to": "core/disk_os/thin.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/tiering.py",
+          "to": "core/disk_os/tiering.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "disk_os/tmpwatch.py",
+          "to": "core/disk_os/tmpwatch.py",
+          "mode": "parameterized",
+          "change": "neutral session names"
+        },
+        {
+          "from": "disk_os/topology.py",
+          "to": "core/disk_os/topology.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/tracker.py",
+          "to": "core/disk_os/tracker.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/traits.py",
+          "to": "core/disk_os/traits.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/tune.py",
+          "to": "core/disk_os/tune.py",
+          "mode": "copied"
+        },
+        {
+          "from": "disk_os/update.py",
+          "to": "core/disk_os/update.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "disk_os/usage.py",
+          "to": "core/disk_os/usage.py",
+          "mode": "copied"
+        },
+        {
+          "from": "native/siso_disk_native.c",
+          "to": "core/native/siso_disk_native.c",
+          "mode": "parameterized",
+          "change": "neutral names"
+        },
+        {
+          "from": "native/siso_fs_helper.c",
+          "to": "core/native/siso_fs_helper.c",
+          "mode": "copied"
+        },
+        {
+          "from": "bin/siso-disk",
+          "to": "bin/siso-disk",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "bin/siso-release-receive",
+          "to": "bin/siso-release-receive",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "bin/siso-vault-serve",
+          "to": "bin/siso-vault-serve",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "bin/born",
+          "to": "bin/born",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/claims_3_0_0.py",
+          "to": "tests/claims_3_0_0.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_disk_os.py",
+          "to": "tests/test_disk_os.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_dup_repos.py",
+          "to": "tests/test_dup_repos.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_ephemeral_harness_tmpwatch.py",
+          "to": "tests/test_ephemeral_harness_tmpwatch.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_phase2_adversarial.py",
+          "to": "tests/test_phase2_adversarial.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_release_receiver.py",
+          "to": "tests/test_release_receiver.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v22_autopilot_fleet.py",
+          "to": "tests/test_v22_autopilot_fleet.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v23_kernels_fleet.py",
+          "to": "tests/test_v23_kernels_fleet.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v24_fleet_states.py",
+          "to": "tests/test_v24_fleet_states.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v24_heartbeat_truth.py",
+          "to": "tests/test_v24_heartbeat_truth.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v25_ephemeral_sessions.py",
+          "to": "tests/test_v25_ephemeral_sessions.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v26_mini_storage.py",
+          "to": "tests/test_v26_mini_storage.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v27_capacity.py",
+          "to": "tests/test_v27_capacity.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v27_guard.py",
+          "to": "tests/test_v27_guard.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v27_memory.py",
+          "to": "tests/test_v27_memory.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v27_receipts.py",
+          "to": "tests/test_v27_receipts.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v28_claims.py",
+          "to": "tests/test_v28_claims.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v29_lifecycle.py",
+          "to": "tests/test_v29_lifecycle.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v30_engine.py",
+          "to": "tests/test_v30_engine.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v30_tiering.py",
+          "to": "tests/test_v30_tiering.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v31_move_guard.py",
+          "to": "tests/test_v31_move_guard.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v32_low_disk_notice.py",
+          "to": "tests/test_v32_low_disk_notice.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v33_cores.py",
+          "to": "tests/test_v33_cores.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v34_sight.py",
+          "to": "tests/test_v34_sight.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v35_no_useless_work.py",
+          "to": "tests/test_v35_no_useless_work.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v36_gate.py",
+          "to": "tests/test_v36_gate.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v40_finished_copies.py",
+          "to": "tests/test_v40_finished_copies.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v41_git_packs.py",
+          "to": "tests/test_v41_git_packs.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v42_file_watcher.py",
+          "to": "tests/test_v42_file_watcher.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v43_keep_space.py",
+          "to": "tests/test_v43_keep_space.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v44_heard.py",
+          "to": "tests/test_v44_heard.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v46_issues_close.py",
+          "to": "tests/test_v46_issues_close.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v47_saves.py",
+          "to": "tests/test_v47_saves.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v48_short_disk_tmp.py",
+          "to": "tests/test_v48_short_disk_tmp.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v49_rescue_sessions.py",
+          "to": "tests/test_v49_rescue_sessions.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v50_linux_keep_space.py",
+          "to": "tests/test_v50_linux_keep_space.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v51_share.py",
+          "to": "tests/test_v51_share.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v52_usage.py",
+          "to": "tests/test_v52_usage.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v53_retention_audits.py",
+          "to": "tests/test_v53_retention_audits.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v54_cpu_ram.py",
+          "to": "tests/test_v54_cpu_ram.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v55_fleet_router_propose.py",
+          "to": "tests/test_v55_fleet_router_propose.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v56_perf_compress.py",
+          "to": "tests/test_v56_perf_compress.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v57_hotpaths_safety.py",
+          "to": "tests/test_v57_hotpaths_safety.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v58_clones_dedupe_fixes.py",
+          "to": "tests/test_v58_clones_dedupe_fixes.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v59_v4_native_atlas_core.py",
+          "to": "tests/test_v59_v4_native_atlas_core.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v60_native_c11_v5.py",
+          "to": "tests/test_v60_native_c11_v5.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v61_spaces.py",
+          "to": "tests/test_v61_spaces.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v61_storage_reclaim_fixes.py",
+          "to": "tests/test_v61_storage_reclaim_fixes.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v62_topology_seeds.py",
+          "to": "tests/test_v62_topology_seeds.py",
+          "mode": "copied"
+        },
+        {
+          "from": "tests/test_v64_software3_upgrade.py",
+          "to": "tests/test_v64_software3_upgrade.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v65_doctor_hud.py",
+          "to": "tests/test_v65_doctor_hud.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v66_wave2_hardening.py",
+          "to": "tests/test_v66_wave2_hardening.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_v67_mcp_probe_redact.py",
+          "to": "tests/test_v67_probe_redact.py",
+          "mode": "parameterized"
+        },
+        {
+          "from": "docs/RELEASE-RECEIVER.md",
+          "to": "docs/RELEASE-RECEIVER.md",
+          "mode": "parameterized",
+          "change": "runbook, key rotation and roadmap added"
+        },
+        {
+          "from": "LICENSE",
+          "to": "LICENSE",
+          "mode": "parameterized",
+          "change": "copyright line names SISO Labs"
+        },
+        {
+          "from": "VERSION",
+          "to": "VERSION",
+          "mode": "copied"
+        }
+      ],
+      "leftOut": [
+        {
+          "path": "disk_os/inject.py, disk_os/intercept.py, disk_os/zones.py, hooks/",
+          "why": "They set up and wrap coding agents. That belongs to agent-os.",
+          "tests": [
+            "tests/test_v37_agent_shell.py",
+            "tests/test_v63_zero_opt_in_hooks.py",
+            "tests/test_v22_autopilot_fleet.py: the lease hook"
+          ]
+        },
+        {
+          "path": "disk_os/mcp_server.py, bin/siso-disk-mcp",
+          "why": "A tool server for coding agents.",
+          "tests": [
+            "tests/test_v67_mcp_probe_redact.py: class Server"
+          ]
+        },
+        {
+          "path": "bin/publish, bin/push-release, bin/check-all, tests/private-check.sh, tests/real-os-smoke.sh",
+          "why": "They publish and check the source repository itself. tests/test_boundary.py and tests/run.py do that work here.",
+          "tests": [
+            "tests/test_v45_push_release.py",
+            "tests/test_v64_software3_upgrade.py: publish and page tests",
+            "tests/test_v65_doctor_hud.py: class Privacy",
+            "tests/test_v66_wave2_hardening.py: private-check"
+          ]
+        },
+        {
+          "path": "ops/, setup/, site/, assets/, *.md",
+          "why": "Notes, website and working papers of the source repository.",
+          "tests": []
+        }
+      ],
+      "note": "Upstream's planted bugs were checked by hand. tests/test_planted_bugs.py runs 11 on every push."
+    },
+    {
+      "name": "siso-omarchy",
+      "repo": "https://github.com/sisodias/siso-omarchy",
+      "commit": "214aa892a933a5bc70524687405c5f4a59334c92",
+      "date": "2026-12-26",
+      "license": "MIT",
+      "mode": "parameterized",
+      "manifest": "factory/split-manifest.json, the 5 entries marked bedrock-machine",
+      "files": [
+        {
+          "from": "bin/can-move",
+          "to": "ops/can-move",
+          "blob": "3cc7c164b7ece6e27fd69aaaff0f110d08062647",
+          "mode": "parameterized",
+          "change": "comments only"
+        },
+        {
+          "from": "bin/siso-client-enroll",
+          "to": "ops/client_enroll.py",
+          "blob": "84887938d4cb0a36ed9ad3f92bdc91616b8440ab",
+          "mode": "parameterized",
+          "change": "finds client_health.py beside itself; description"
+        },
+        {
+          "from": "bin/siso-client-health",
+          "to": "ops/client_health.py",
+          "blob": "122845e9bf4643601be3156c26c4f2ff1add9b65",
+          "mode": "parameterized",
+          "change": "wording only"
+        },
+        {
+          "from": "bin/siso-vm-admit",
+          "to": "ops/vm_admit.py",
+          "blob": "e109a09b5bdd15e290fcf0433b0c7404e90ecbb5",
+          "mode": "parameterized",
+          "change": "a private volume path and the lock path became SISO_LIMA_HOMES and SISO_VM_ADMIT_LOCK; the budget defaults to half of this machine's memory; `run --need-gib N -- cmd` no longer passes --need-gib to cmd"
+        },
+        {
+          "from": "bin/timeout",
+          "to": "ops/timeout",
+          "blob": "167f51ffb80f9b775278414b960bbd247fa0eb02",
+          "mode": "parameterized",
+          "change": "comments only"
+        },
+        {
+          "from": "bin/tests/test_client_enroll.py",
+          "to": "tests/test_client_enroll.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "bin/tests/test_timeout_shim.py",
+          "to": "tests/test_timeout.py",
+          "mode": "parameterized",
+          "change": "new layout"
+        },
+        {
+          "from": "bin/tests/test_siso_vm_admit.py",
+          "to": "tests/test_vm_admit.py",
+          "mode": "parameterized",
+          "change": "extended"
+        },
+        {
+          "from": "bin/can-move.test.sh",
+          "to": "tests/test_can_move.py",
+          "mode": "parameterized",
+          "change": "rewritten in Python, same cases"
+        }
+      ],
+      "leftOut": []
+    },
+    {
+      "name": "siso-hosting",
+      "repo": "https://github.com/sisodias/siso",
+      "commit": "a686e3040e24c39ee5061ee9cc14b41eec183679",
+      "date": "2026-12-26",
+      "license": "Not published; nothing is copied",
+      "mode": "pointer",
+      "path": "packages/online",
+      "files": [],
+      "note": "Puts a machine online and keeps it there. It belongs here by ADR-0031 and moves in phase 2."
+    }
+  ]
+}

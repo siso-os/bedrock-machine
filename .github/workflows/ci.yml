@@ -1,0 +1,62 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  TZ: UTC
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: gitleaks
+        env:
+          VERSION: 8.30.1
+        run: |
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) build=linux_x64 sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
+            Darwin-arm64) build=darwin_arm64 sum=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ;;
+            Darwin-x86_64) build=darwin_x64 sum=dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${build}.tar.gz"
+          echo "$sum  gitleaks.tgz" | shasum -a 256 -c -
+          mkdir -p tools && tar xzf gitleaks.tgz -C tools gitleaks
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: No secret in any commit
+        run: gitleaks git --redact --no-banner .
+      - name: Layers, no coding agent, nothing private
+        run: python3 tests/run.py boundary
+      - name: Facts match the code
+        run: python3 bin/emit-site-facts.py --check
+      - name: A Btrfs disk to test on, and restic
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq restic btrfs-progs
+          truncate -s 8G "$RUNNER_TEMP/disk.img"
+          mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
+          sudo mkdir /mnt/work
+          sudo mount -o loop "$RUNNER_TEMP/disk.img" /mnt/work
+          sudo chown "$USER" /mnt/work
+          echo "TMPDIR=/mnt/work" >> "$GITHUB_ENV"
+      - name: Every test
+        run: python3 tests/run.py
