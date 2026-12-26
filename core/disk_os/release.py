@@ -23,10 +23,14 @@ pressure probe propose reapers redact release router saves scanner scratch seeds
 thin tiering tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
+_PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
+_ERP_SWITCH = "__init__ cli contract control supervisor".split()
 PUBLIC_FILES = (
     "bin/born", "bin/siso-disk", "bin/siso-release-receive", "bin/siso-vault-serve",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
+    *(f"core/disk_os/pg_recovery/{name}.py" for name in _PG_RECOVERY),
+    *(f"core/disk_os/erp_switch/{name}.py" for name in _ERP_SWITCH),
     "core/native/siso_disk_native.c", "core/native/siso_fs_helper.c",
 )
 

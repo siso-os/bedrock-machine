@@ -6,8 +6,8 @@
   "version": "5.1.0",
   "license": "MIT",
   "generated_from": "bin/emit-site-facts.py",
-  "commit": "099bfd65f9c96c65aeaa3a7f3e60b484e34a8fd5",
-  "generated_at": "2026-12-26T15:01:31Z",
+  "commit": "e742f706536e39f888df072a192d38f45b9e94c5",
+  "generated_at": "2026-12-26T18:08:16Z",
   "urls": {
     "site": "https://disk-os.sisolabs.space",
     "upcoming_site": "https://bedrock-machine.sisolabs.space",
@@ -15,11 +15,12 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 755,
-    "testFiles": 59,
+    "tests": 783,
+    "testFiles": 61,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
-    "plantedBugs": 14,
+    "plantedPostgresBugs": 12,
+    "plantedBugs": 26,
     "commands": 9,
     "runtimeDependencies": 0,
     "agentImportsInKernel": 0,
@@ -38,8 +39,8 @@
       "ubuntu-latest",
       "macos-latest"
     ],
-    "total_tests": 755,
-    "shared_tests": 708,
+    "total_tests": 783,
+    "shared_tests": 736,
     "linux_only_tests": 22,
     "macos_only_tests": 25
   },
@@ -60,13 +61,25 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 58,
-      "lines": 34000
+      "lines": 34004
     },
     {
       "name": "release-receiver",
       "path": "core/disk_os/release_receiver",
       "files": 12,
-      "lines": 1830
+      "lines": 1837
+    },
+    {
+      "name": "pg-recovery",
+      "path": "core/disk_os/pg_recovery",
+      "files": 7,
+      "lines": 572
+    },
+    {
+      "name": "erp-switch",
+      "path": "core/disk_os/erp_switch",
+      "files": 5,
+      "lines": 483
     },
     {
       "name": "native",

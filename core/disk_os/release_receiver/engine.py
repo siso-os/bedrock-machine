@@ -12,6 +12,7 @@ import fcntl
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -67,9 +68,13 @@ class Receiver:
         """Live data must not sit in the folder this program swaps, and must be a full path."""
         if value is None:
             return None
+        if re.search(r"(?i)^(?:postgres(?:ql)?|postgresql\+\w+):/|(?:^|\s)(?:host|hostaddr|dbname|user|port|service)\s*=", str(value)):
+            raise Refused("postgresql_as_sqlite_refused", field=field)
         if not isinstance(value, (str, Path)) or not os.path.isabs(value):
             raise Refused("config_invalid", field=field, why="needs a full path")
         path, root = Path(os.path.realpath(value)), self.home.root
+        if any((folder / "PG_VERSION").is_file() for folder in (path, *path.parents)):
+            raise Refused("postgresql_as_sqlite_refused", field=field)
         if path == root or root in path.parents or path in root.parents:
             raise Refused("config_invalid", field=field, why="must be outside the install folder, and not around it")
         return path
@@ -77,7 +82,7 @@ class Receiver:
     # ---------------------------------------------------------------- shared pieces
 
     @contextlib.contextmanager
-    def _alone(self) -> Iterator[None]:
+    def _alone(self, *, postgres: bool = False) -> Iterator[None]:
         self.home.make()
         fd = os.open(self.home.root / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
@@ -87,6 +92,8 @@ class Receiver:
                 if error.errno in (errno.EWOULDBLOCK, errno.EACCES):
                     raise Refused("another_run_is_active") from None
                 raise
+            if not postgres and (self.home.root / "Switch.v1.json").exists():
+                raise Refused("postgresql_supervisor_required")
             yield
         finally:
             os.close(fd)

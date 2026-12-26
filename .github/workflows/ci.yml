@@ -51,12 +51,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq restic btrfs-progs
+          sudo apt-get install -y -qq restic btrfs-progs postgresql-16 postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
           truncate -s 8G "$RUNNER_TEMP/disk.img"
           mkfs.btrfs -q "$RUNNER_TEMP/disk.img"
           sudo mkdir /mnt/work
           sudo mount -o loop,user_subvol_rm_allowed "$RUNNER_TEMP/disk.img" /mnt/work
           sudo chown "$USER" /mnt/work
           echo "TMPDIR=/mnt/work" >> "$GITHUB_ENV"
+      - name: PostgreSQL 16 tools
+        if: runner.os == 'macOS'
+        run: |
+          brew list --versions postgresql@16 >/dev/null || brew install postgresql@16
+          echo "$(brew --prefix postgresql@16)/bin" >> "$GITHUB_PATH"
       - name: Every test
         run: python3 tests/run.py
