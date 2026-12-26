@@ -58,10 +58,23 @@ class OpenDatabaseOnLinux(unittest.TestCase):
             try:
                 self.assertTrue(kernels._has_ended(f"/proc/{ended.pid}"))
                 self.assertFalse(kernels._has_ended(f"/proc/{os.getpid()}"))
-                if os.getuid():  # root may read it
-                    with self.assertRaises(PermissionError):
-                        os.listdir(f"/proc/{ended.pid}/fd")
+                # Some kernels leave a readable, empty fd directory on a zombie.
+                # Exercise the real kernel and the permission-denied path on both.
+                directory = f"/proc/{ended.pid}/fd"
+                try:
+                    self.assertEqual(os.listdir(directory), [])
+                except PermissionError:
+                    self.assertNotEqual(os.getuid(), 0)
                 self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
+                listdir = os.listdir
+
+                def inaccessible(path):
+                    if path == directory:
+                        raise PermissionError
+                    return listdir(path)
+
+                with mock.patch.object(os, "listdir", inaccessible):
+                    self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
                 with subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1]); print(1, flush=True); input()", db],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
                     holder.stdout.readline()
