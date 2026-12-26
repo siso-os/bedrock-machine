@@ -1,4 +1,4 @@
-"""On macOS a database is rewritten only when lsof proves that nobody else has it open.
+"""A database is rewritten only when it is proved that nobody else has it open: by lsof on macOS, by /proc on Linux.
 
 lsof exits 1 when any file it was asked about is not open, also when it lists somebody who holds another one of them.
 """
@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
+from tests.only_on import LINUX
 from disk_os import kernels
 
 ISDIR = os.path.isdir
@@ -41,6 +43,33 @@ class OpenDatabase(unittest.TestCase):
         self.assertEqual(self.ask(1, "", "lsof: cannot read"), (False, ["lsof-rc:1"]))
         self.assertEqual(self.ask(1, f"p{os.getpid()}\n", "lsof: cannot read"), (False, ["lsof-rc:1"]))
         self.assertEqual(self.ask(2, f"p{os.getpid()}\n"), (False, ["lsof-rc:2"]))
+
+
+@LINUX
+class OpenDatabaseOnLinux(unittest.TestCase):
+    def test_a_process_that_ended_is_no_holder_and_hides_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "app.sqlite")
+            with open(db, "w"):
+                pass
+            os.chmod(db, 0o600)
+            ended = subprocess.Popen(["true"])
+            os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)  # it ended, and stays until wait() below
+            try:
+                self.assertTrue(kernels._has_ended(f"/proc/{ended.pid}"))
+                self.assertFalse(kernels._has_ended(f"/proc/{os.getpid()}"))
+                if os.getuid():  # root may read it
+                    with self.assertRaises(PermissionError):
+                        os.listdir(f"/proc/{ended.pid}/fd")
+                self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
+                with subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1]); print(1, flush=True); input()", db],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+                    holder.stdout.readline()
+                    self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)),
+                                     (False, [f"pid:{holder.pid}:fd:app.sqlite"]))
+                    holder.communicate(b"\n")
+            finally:
+                ended.wait()
 
 
 if __name__ == "__main__":

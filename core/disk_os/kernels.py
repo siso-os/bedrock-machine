@@ -449,6 +449,22 @@ def _proc_is_hidepid() -> bool:
     return False
 
 
+def _has_ended(pdir: str) -> bool:
+    """A process that ended and waits for its parent holds no file, but its fd folder belongs to root, so it cannot be read.
+    One that is just ending gets a moment to finish."""
+    for _ in range(5):
+        try:
+            with open(f"{pdir}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+                if fh.read().rpartition(")")[2].split()[:1] in (["Z"], ["X"]):
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        except OSError:
+            return False
+        time.sleep(0.01)
+    return False
+
+
 def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[bool, list[str]]:
     """Fail-closed check that ZERO processes hold open FDs or mmaps on db, -wal, or -shm.
 
@@ -524,6 +540,8 @@ def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[boo
                 except FileNotFoundError:
                     continue
                 except PermissionError:
+                    if _has_ended(pdir):
+                        continue
                     if not is_sys_nondumpable:
                         return (False, [f"proc-fddir-eacces:pid:{pid}:{comm}"])
                 except OSError:

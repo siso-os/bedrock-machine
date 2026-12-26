@@ -36,6 +36,7 @@ def run_unit(name: str, cache: str) -> dict:
     """The test gets an empty home, so it never reads or changes the settings of the machine it runs on."""
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="home-") as home, tempfile.TemporaryFile("w+") as log:
+        home = os.path.realpath(home)  # on a Mac the temporary folder can be a link
         os.mkdir(os.path.join(home, ".cache"))
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SISO_", "XDG_"))}
         env.update(TZ="UTC", PYTHONDONTWRITEBYTECODE="1", HOME=home, XDG_CACHE_HOME=cache,
