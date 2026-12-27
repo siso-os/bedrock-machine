@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 from disk_os.fs_ops import statx_info
+from disk_os.timebase import current_boot_id
 
 FENCED_STATES = ("QUARANTINING", "QUARANTINED", "UNDOING", "PURGING", "HIBERNATING", "COMPACTING", "HOLD_AMBIGUOUS")
 
@@ -27,14 +28,6 @@ def default_lease_db() -> str:
         "XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")
     )
     return os.path.join(state_home, "siso-disk", "state.sqlite")
-
-
-def current_boot_id() -> str:
-    try:
-        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as fh:
-            return fh.read().strip()
-    except OSError:
-        return "non-linux"
 
 
 def pid_start_ticks(pid: int) -> int | None:
