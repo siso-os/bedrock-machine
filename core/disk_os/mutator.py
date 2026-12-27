@@ -8,7 +8,7 @@ import subprocess
 import time
 from typing import Any
 
-from disk_os import move_guard
+from disk_os import move_guard, timebase
 from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath, safe_rmdir_tree, statx_info
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.policy import Policy
@@ -222,7 +222,8 @@ def quarantine_worktree(
     if os.path.islink(q_base) or os.lstat(q_base).st_dev != stx.dev:
         raise SafetyRefusal("quarantine directory must be on the same subvolume/device (EXDEV)", 2)
 
-    now = int(time.time())
+    stamp = timebase.clock_stamp()
+    now = stamp["wall_s"]
     purge_after = now + hold_seconds
     src_parent = os.path.dirname(real_path)
     src_name = os.path.basename(real_path)
@@ -244,6 +245,9 @@ def quarantine_worktree(
             "require_linked_worktree": require_linked_worktree,
             "scratch_proof": scratch_proof,
             **(extra_payload or {}),
+            "quarantined_boot_id": stamp["boot_id"],
+            "quarantined_boot_s": stamp["boot_s"],
+            "hold_s": hold_seconds,
         },
         workspace_state="QUARANTINING",
     )
@@ -425,14 +429,23 @@ def purge_quarantine(
         raise SafetyRefusal(f"operation {op_id} is not in QUARANTINED state", 2)
 
     # Check the authoritative journaled deadline in SQLite (NOT editable quarantine.json!).
-    purge_after = int(intent_peek["payload"]["purge_after"])
+    payload = intent_peek["payload"]
+    purge_after = int(payload["purge_after"])
     now = now_override if now_override is not None else int(time.time())
     if now < purge_after:
         raise SafetyRefusal(
             f"quarantine hold active ({purge_after - now}s remaining); refusing early purge", 2
         )
 
-    cold = intent_peek["payload"].get("offload")
+    if now_override is None and payload.get("hold_s") is not None:
+        boot_id = payload.get("quarantined_boot_id")
+        boot_s = payload.get("quarantined_boot_s")
+        if boot_id and boot_id not in ("unknown", "non-linux") and boot_s is not None:
+            # A regressing boot clock cannot prove that this hold expired.
+            if boot_id == timebase.current_boot_id() and timebase.boot_elapsed_s() - boot_s < payload["hold_s"]:
+                raise SafetyRefusal("quarantine hold active on boot clock; refusing early purge", 2)
+
+    cold = payload.get("offload")
     if cold:
         from disk_os.tiering import verify_purge
         verify_purge(intent_peek, store, policy)
