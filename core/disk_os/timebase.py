@@ -19,6 +19,8 @@ def current_boot_id() -> str:
                 return value
         except (OSError, UnicodeError):
             pass
+    if sys.platform != "darwin":
+        return "unknown"
     try:
         raw = subprocess.check_output(["sysctl", "-n", "kern.boottime"], text=True)
     except (OSError, subprocess.SubprocessError, UnicodeError):
