@@ -3,7 +3,7 @@
 
 This machine kernel guards disk and memory, reports health, installs signed releases and verifies PostgreSQL recovery. Client machines run it without a coding agent.
 
-Tracked inventory · 9 bin commands · 846 tests · 26 planted faults
+Tracked inventory · 9 bin commands · 855 tests · 26 planted faults
 
 ## Where to work
 
