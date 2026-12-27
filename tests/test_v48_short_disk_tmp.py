@@ -87,7 +87,8 @@ class ShortDisk(unittest.TestCase):
     def test_a_secret_and_unpushed_work_are_never_lost(self) -> None:
         secret, repo = self.folder("secret", file=".env"), self.folder("repo", file="work.txt")
         for args in (["init", "-q"], ["add", "."], ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x"]):
-            subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True)
+            subprocess.run(["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repo, *args],  # tidying up behind us races age()
+                           check=True, capture_output=True)
         self.age(repo, 7)
         res = self.sweep()
         self.assertTrue(self.why(res, secret).startswith("sensitive-file"))
