@@ -5,6 +5,7 @@ import contextlib
 from dataclasses import replace
 import os
 from pathlib import Path
+import select
 import signal
 import sqlite3
 import subprocess
@@ -94,16 +95,32 @@ class GateTests(Local):
         cores, ram, seconds = self.learned("units")
         self.assertTrue(.1 <= cores < 1 and 0 < ram < 100 and 2 <= seconds < 15, (cores, ram, seconds))
 
+    def wait_for_stderr(self, proc, needle, timeout=10.0):
+        lines = []
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            ready, _, _ = select.select([proc.stderr], [], [], max(0.05, end - time.monotonic()))
+            if not ready:
+                continue
+            line = proc.stderr.readline()
+            if not line:
+                break
+            lines.append(line)
+            if needle in line:
+                return "".join(lines)
+        return "".join(lines)
+
     def test_a_job_that_does_not_fit_starts_when_another_ends(self):
         first = self.shell("read line", "--task-class", "a", "--ram-gib", "30", avail=40)
         self.assertTrue(first.stdout.readline())
         second = self.shell("true", "--task-class", "b", "--ram-gib", "30", avail=40)
-        time.sleep(1.2)
+        notice = self.wait_for_stderr(second, "starting when there is room")
+        self.assertIn("starting when there is room", notice)
         self.assertEqual(claimed().jobs, 1)
         ended = time.time_ns()
         first.communicate("\n", timeout=10)
         self.assertGreater(int(second.stdout.readline().split()[1]), ended)
-        self.assertIn("starting when there is room", second.communicate(timeout=10)[1])
+        second.communicate(timeout=10)
 
     def test_as_many_as_fit_run_at_once(self):
         # Give the simulated 64 GiB machine four CPUs so memory is the limiting resource.
@@ -136,10 +153,11 @@ class GateTests(Local):
         first = self.shell("read line", "--task-class", "a", "--policy", str(policy))
         self.assertTrue(first.stdout.readline())
         second = self.shell("true", "--task-class", "b", "--cores", "0.5", "--policy", str(policy))  # 2 and 0.5 on 2 x 1
-        time.sleep(1.2)
+        notice = self.wait_for_stderr(second, "starting when there is room")
+        self.assertIn("starting when there is room", notice)
         self.assertEqual(claimed().jobs, 1)
         first.communicate("\n", timeout=10)
-        self.assertIn("starting when there is room", second.communicate(timeout=10)[1])
+        second.communicate(timeout=10)
         for wrong in ('"5"', "0", "true"):
             policy.write_text(f'{{"job_cores": {wrong}}}')
             with self.assertRaisesRegex(ValueError, "job_cores"):

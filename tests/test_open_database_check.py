@@ -75,6 +75,21 @@ class OpenDatabaseOnLinux(unittest.TestCase):
 
                 with mock.patch.object(os, "listdir", inaccessible):
                     self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
+                readlink = os.readlink
+
+                def readable_dir_unreadable_fd(path):
+                    if path == directory:
+                        return ["0"]
+                    return listdir(path)
+
+                def denied_readlink(path):
+                    if path == os.path.join(directory, "0"):
+                        raise PermissionError
+                    return readlink(path)
+
+                with mock.patch.object(os, "listdir", readable_dir_unreadable_fd), \
+                     mock.patch.object(os, "readlink", denied_readlink):
+                    self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
                 with subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1]); print(1, flush=True); input()", db],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
                     holder.stdout.readline()
