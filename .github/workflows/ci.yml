@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   TZ: UTC
   PYTHONDONTWRITEBYTECODE: '1'
@@ -16,9 +16,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel] # GitHub macOS arm64 pool starves; macos-15-intel retires 2027-11-29
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -27,7 +27,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: gitleaks
+      - name: Resolve gitleaks release metadata
+        id: gitleaks-meta
         env:
           VERSION: 8.30.1
         run: |
@@ -35,11 +36,34 @@ jobs:
             Linux-x86_64) build=linux_x64 sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb ;;
             Darwin-arm64) build=darwin_arm64 sum=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 ;;
             Darwin-x86_64) build=darwin_x64 sum=dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709 ;;
+            *) echo "Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
           esac
-          cd "$RUNNER_TEMP"
-          curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${build}.tar.gz"
-          echo "$sum  gitleaks.tgz" | shasum -a 256 -c -
-          mkdir -p tools && tar xzf gitleaks.tgz -C tools gitleaks
+          {
+            echo "version=${VERSION}"
+            echo "build=${build}"
+            echo "sha256=${sum}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Cache gitleaks
+        id: gitleaks-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tools
+          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ steps.gitleaks-meta.outputs.version }}-${{ steps.gitleaks-meta.outputs.sha256 }}
+      - name: gitleaks
+        env:
+          VERSION: ${{ steps.gitleaks-meta.outputs.version }}
+          BUILD: ${{ steps.gitleaks-meta.outputs.build }}
+          SHA256: ${{ steps.gitleaks-meta.outputs.sha256 }}
+          CACHE_HIT: ${{ steps.gitleaks-cache.outputs.cache-hit }}
+        run: |
+          if [ "$CACHE_HIT" != "true" ] || [ ! -x "$RUNNER_TEMP/tools/gitleaks" ]; then
+            cd "$RUNNER_TEMP"
+            curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${BUILD}.tar.gz"
+            echo "${SHA256}  gitleaks.tgz" | shasum -a 256 -c -
+            mkdir -p tools && tar xzf gitleaks.tgz -C tools gitleaks
+            rm -f gitleaks.tgz
+          fi
+          test -x "$RUNNER_TEMP/tools/gitleaks"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: No secret in any commit
         run: gitleaks git --redact --no-banner .
@@ -51,7 +75,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq restic btrfs-progs postgresql postgresql-client
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends restic btrfs-progs postgresql postgresql-client
           pg_bin="$(find /usr/lib/postgresql -path '*/bin/initdb' -executable -printf '%h\n' | sort -V | tail -n 1)"
           test -x "$pg_bin/initdb"
           "$pg_bin/initdb" --version
@@ -62,12 +86,48 @@ jobs:
           sudo mount -o loop,user_subvol_rm_allowed "$RUNNER_TEMP/disk.img" /mnt/work
           sudo chown "$USER" /mnt/work
           echo "TMPDIR=/mnt/work" >> "$GITHUB_ENV"
-      - name: PostgreSQL 16 tools
+      - name: Prepare PostgreSQL 16 tools path
         if: runner.os == 'macOS'
         run: |
-          brew list --versions postgresql@16 >/dev/null || brew install postgresql@16
-          pg_bin="$(brew --prefix postgresql@16)/bin"
-          test -x "$pg_bin/initdb"
+          # Homebrew dropped Intel macOS bottles in Sept 2026 (building postgresql@16 + 11 deps from source
+          # exceeds 25m); use prebuilt SHA-256-verified Postgres.app v2.9.7 (PostgreSQL 16.16 universal).
+          if ! mkdir -p /Applications/Postgres.app/Contents/Versions 2>/dev/null; then
+            sudo mkdir -p /Applications/Postgres.app/Contents/Versions
+            sudo chown -R "$USER" /Applications/Postgres.app
+          fi
+      - name: Cache PostgreSQL 16 tools
+        id: pg16-cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /Applications/Postgres.app/Contents/Versions/16
+          key: pg16-${{ runner.os }}-${{ runner.arch }}-2.9.7-cdd4023c68cd0a21b8de6ac7c6e325097182a44e60ab037531ba5ac713274661
+      - name: PostgreSQL 16 tools
+        if: runner.os == 'macOS'
+        env:
+          PGAPP_VERSION: 2.9.7
+          PGAPP_SHA256: cdd4023c68cd0a21b8de6ac7c6e325097182a44e60ab037531ba5ac713274661
+          CACHE_HIT: ${{ steps.pg16-cache.outputs.cache-hit }}
+        run: |
+          pg_root="/Applications/Postgres.app/Contents/Versions/16"
+          pg_bin="${pg_root}/bin"
+          if [ "$CACHE_HIT" != "true" ] || [ ! -x "$pg_bin/initdb" ]; then
+            dmg="$RUNNER_TEMP/Postgres-${PGAPP_VERSION}-16.dmg"
+            mnt="$RUNNER_TEMP/pg16-mnt"
+            curl -fsSLo "$dmg" "https://github.com/PostgresApp/PostgresApp/releases/download/v${PGAPP_VERSION}/Postgres-${PGAPP_VERSION}-16.dmg"
+            echo "${PGAPP_SHA256}  ${dmg}" | shasum -a 256 -c -
+            mkdir -p "$mnt"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
+            trap 'hdiutil detach -quiet "$mnt" 2>/dev/null || true; rm -f "$dmg"' EXIT
+            rm -rf "$pg_root"
+            cp -R "$mnt/Postgres.app/Contents/Versions/16" "$pg_root"
+            hdiutil detach -quiet "$mnt"
+            rm -f "$dmg"
+            trap - EXIT
+          fi
+          for tool in initdb postgres pg_ctl pg_dump pg_restore pg_basebackup pg_verifybackup pg_waldump psql; do
+            test -x "$pg_bin/$tool"
+          done
           "$pg_bin/initdb" --version
           echo "$pg_bin" >> "$GITHUB_PATH"
       - name: Every test

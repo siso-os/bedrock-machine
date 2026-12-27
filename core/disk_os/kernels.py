@@ -533,6 +533,8 @@ def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[boo
                         except FileNotFoundError:
                             pass
                         except PermissionError:
+                            if _has_ended(pdir):
+                                break
                             if not is_sys_nondumpable:
                                 return (False, [f"proc-fd-eacces:pid:{pid}:{comm}"])
                         except OSError:
@@ -557,6 +559,8 @@ def _open_holders_for_sqlite(db_real: str, db_stat: os.stat_result) -> tuple[boo
                 except FileNotFoundError:
                     continue
                 except PermissionError:
+                    if _has_ended(pdir):
+                        continue
                     if not is_sys_nondumpable:
                         return (False, [f"proc-maps-eacces:pid:{pid}:{comm}"])
                 except OSError:

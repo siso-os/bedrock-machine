@@ -164,7 +164,8 @@ def wait(job: Workload, path: str, ended, longest: float, cores: float) -> int |
                         return state.claim(1, job.disk_bytes, job.ram_bytes, job.floor_bytes, job.millicores)
             if not told:
                 told = True
-                print("siso-disk: other heavy jobs are using this machine, starting when there is room", file=sys.stderr)
+                print("siso-disk: other heavy jobs are using this machine, starting when there is room",
+                      file=sys.stderr, flush=True)
             time.sleep(.5)
     finally:
         os.close(turn)
