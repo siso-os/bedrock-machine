@@ -193,10 +193,12 @@ class GateTests(Local):
         first = self.shell("read line", "--task-class", "a", "--ram-gib", "30", avail=40)
         self.assertTrue(first.stdout.readline())
         second = self.shell("true", "--task-class", "b", "--ram-gib", "30", avail=40)
-        time.sleep(1)
+        notice = self.wait_for_stderr(second, "starting when there is room")
+        self.assertIn("starting when there is room", notice)
         second.send_signal(signal.SIGKILL)
         second.wait()
-        self.assertEqual(second.stderr.read().count("\n"), 1)  # The reading ends when the waiter does.
+        tail = second.stderr.read()  # The reading ends when the waiter does.
+        self.assertEqual((notice + tail).count("\n"), 1)
         self.assertEqual(claimed().jobs, 1)
 
     def test_whatever_breaks_the_shell_goes_on(self):
