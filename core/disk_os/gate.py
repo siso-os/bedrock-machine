@@ -55,12 +55,67 @@ def alive(pid: int) -> bool:
     return True
 
 
-def ending(pid: int):
+def _proc_start_identity(pid: int) -> str | None:
+    """Return a PID-reuse-resistant start identity for `pid`, or None if gone/unavailable."""
+    if pid <= 0:
+        return None
+    if sys.platform == "linux":
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 1 :].split()
+        if len(fields) <= 19 or not fields[19].isdigit():
+            return None
+        return f"linux:{fields[19]}"
+    import subprocess
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    lstart = (r.stdout or "").strip()
+    return f"{sys.platform}:{lstart}" if lstart else None
+
+
+def _open_pidfd(pid: int) -> int:
+    """Open a Linux pidfd above stderr so dup2(0..2) in a daemon child never clobbers it."""
+    pfd = os.pidfd_open(pid)
+    if pfd < 3:
+        try:
+            high = fcntl.fcntl(pfd, getattr(fcntl, "F_DUPFD_CLOEXEC", fcntl.F_DUPFD), 3)
+        except OSError:
+            os.close(pfd)
+            raise
+        os.close(pfd)
+        pfd = high
+    return pfd
+
+
+def _ending_from_pidfd(pidfd: int):
+    """A wait function backed by an already-open Linux pidfd (survives fork and ignores PID reuse)."""
+    return lambda seconds: bool(select.select([pidfd], [], [], seconds)[0])
+
+
+def ending(pid: int, pidfd: int | None = None):
     """A function that waits some seconds and says whether the process has ended, collected by its parent or not."""
+    if pidfd is not None:
+        return _ending_from_pidfd(pidfd)
     try:
         if hasattr(os, "pidfd_open"):
             fd = os.pidfd_open(pid)
-            return lambda seconds: bool(select.select([fd], [], [], seconds)[0])
+            return _ending_from_pidfd(fd)
         queue = select.kqueue()
         queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
         return lambda seconds: bool(queue.control([], 1, seconds))
@@ -116,24 +171,73 @@ def wait(job: Workload, path: str, ended, longest: float, cores: float) -> int |
     return None
 
 
-def keep(fd: int, pid: int, job: Workload, path: str, key: tuple, usual: float | None, state_db: str | None) -> None:
+def _close_other_fds(keep_fds: set[int], null: int) -> None:
+    """Close inherited file descriptors >= 3 except those explicitly kept."""
+    kept = sorted(f for f in keep_fds if f >= 3)
+    lo = 3
+    for k in kept:
+        if lo < k:
+            os.closerange(lo, k)
+        lo = k + 1
+    hi = max(4096, lo)
+    if lo < hi:
+        os.closerange(lo, hi)
+    if null >= 3 and null not in keep_fds and null >= hi:
+        os.close(null)
+
+
+def keep(
+    fd: int,
+    pid: int,
+    job: Workload,
+    path: str,
+    key: tuple,
+    usual: float | None,
+    state_db: str | None,
+    pidfd: int | None = None,
+    expected_identity: str | None = None,
+) -> None:
     """Hold the claim until the process ends. Nothing of the shell that called stays open here."""
-    os.setsid()
-    os.chdir("/")
-    null = os.open(os.devnull, os.O_RDWR)
-    for stream in range(3):
-        os.dup2(null, stream)
-    os.closerange(3, fd)
-    os.closerange(fd + 1, 4096)
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.setitimer(signal.ITIMER_REAL, HANGS)
-    ended = ending(pid)
-    watch = telemetry.Watch(fd, path, job, usual or 60, pid)
-    while not ended(1):
-        watch.look(pid)
+    fd_closed = False
+    try:
+        os.setsid()
+        os.chdir("/")
+        null = os.open(os.devnull, os.O_RDWR)
+        for stream in range(3):
+            os.dup2(null, stream)
+        keep_fds = {fd} if pidfd is None else {fd, pidfd}
+        _close_other_fds(keep_fds, null)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
         signal.setitimer(signal.ITIMER_REAL, HANGS)
-    os.close(fd)
-    watch.record(key, 0, state_db)
+        if pidfd is not None:
+            ended = _ending_from_pidfd(pidfd)
+        else:
+            ended = ending(pid)
+            if expected_identity is not None:
+                actual = _proc_start_identity(pid)
+                if actual != expected_identity:
+                    os.close(fd)
+                    fd_closed = True
+                    if actual is None:
+                        watch = telemetry.Watch(fd, path, job, usual or 60, 0)
+                        watch.record(key, 0, state_db)
+                    return
+        already_done = ended(0)
+        watch = telemetry.Watch(fd, path, job, usual or 60, 0 if already_done else pid)
+        if not already_done:
+            while not ended(1):
+                watch.look(pid)
+                signal.setitimer(signal.ITIMER_REAL, HANGS)
+        os.close(fd)
+        fd_closed = True
+        watch.record(key, 0, state_db)
+    finally:
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+        if not fd_closed:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def main(argv: list[str]) -> int:
@@ -154,11 +258,25 @@ def main(argv: list[str]) -> int:
     outer = os.environ.get("SISO_DISK_JOB", "")
     if outer.isdigit() and alive(int(outer)):
         return 0  # Part of a job that has its place. It would wait for itself.
+    pidfd: int | None = None
+    fd: int | None = None
+    start_identity: str | None = None
     try:
         # An input nobody closes, or a folder that macOS holds back while it asks somebody for permission.
         signal.signal(signal.SIGALRM, late)
         signal.setitimer(signal.ITIMER_REAL, LONGEST + GRACE)
-        ended = ending(args.pid)
+        if hasattr(os, "pidfd_open"):
+            try:
+                pidfd = _open_pidfd(args.pid)
+                ended = _ending_from_pidfd(pidfd)
+            except ProcessLookupError:
+                ended = lambda seconds: True
+            except OSError:
+                ended = ending(args.pid)
+                start_identity = _proc_start_identity(args.pid)
+        else:
+            ended = ending(args.pid)
+            start_identity = _proc_start_identity(args.pid)
         name = args.task_class
         if name == "-":
             name = hashlib.sha256(sys.stdin.buffer.read(65536)).hexdigest()[:16]
@@ -172,12 +290,28 @@ def main(argv: list[str]) -> int:
         fd = wait(job, path, ended, 0 if usual is not None and usual < SHORT else LONGEST,
                   policy.job_cores or os.cpu_count() or 1)
         signal.setitimer(signal.ITIMER_REAL, 0)
-        if fd is None or os.fork():
+        if fd is None:
+            if pidfd is not None:
+                os.close(pidfd)
+                pidfd = None
+            return 0
+        if os.fork():
+            if pidfd is not None:
+                os.close(pidfd)
+                pidfd = None
+            os.close(fd)
+            fd = None
             return 0
     except (Exception, Late) as exc:  # The shell goes on without a claim. Say why, and never stop a job over it.
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         print(f"siso-disk: starting without a claim ({type(exc).__name__}: {exc})", file=sys.stderr)
         return 0
     try:
-        keep(fd, args.pid, job, path, key, usual, args.state_db)
+        keep(fd, args.pid, job, path, key, usual, args.state_db, pidfd=pidfd, expected_identity=start_identity)
     finally:
         os._exit(0)
