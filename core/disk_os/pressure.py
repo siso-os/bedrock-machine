@@ -582,34 +582,103 @@ def _probe_tmpfs(paths: tuple[str, ...] = ("/tmp", "/dev/shm")) -> list[dict[str
     return out
 
 
-def _probe_vm_sparse_disks() -> dict[str, Any]:
-    """Read Lima / Colima sparse disk images (st_blocks*512 vs st_size) — NEVER touches macOS Docker TCC path."""
-    home = os.path.expanduser("~")
+def _probe_vm_sparse_disks(home_override: str | None = None) -> dict[str, Any]:
+    """Read Lima / Colima sparse disk images (st_blocks*512 vs st_size) — NEVER touches macOS Docker TCC path.
+
+    Separates same-device local SSD images from symlinks pointing onto external volumes (`st_dev != home_dev`)
+    so offloaded external disks never inflate local SSD totals.
+    """
+    home = os.path.expanduser(home_override) if home_override else os.path.expanduser("~")
+    try:
+        home_dev: int | None = os.lstat(home).st_dev
+    except OSError:
+        home_dev = None
     globs = [
         ("lima", os.path.join(home, ".lima")),
         ("colima", os.path.join(home, ".colima", "_lima")),
     ]
     disks: list[dict[str, Any]] = []
+    external_disks: list[dict[str, Any]] = []
     total_alloc = 0
     reclaim_est = 0
+    external_alloc = 0
     for kind, base in globs:
         if not os.path.isdir(base):
             continue
         try:
+            base_is_link = os.path.islink(base)
+            base_dev = os.stat(base).st_dev
+        except OSError:
+            continue
+        try:
             for inst in sorted(os.listdir(base)):
                 inst_dir = os.path.join(base, inst)
+                try:
+                    inst_lst = os.lstat(inst_dir)
+                except OSError:
+                    continue
+                inst_is_link = os.path.islink(inst_dir)
                 if not os.path.isdir(inst_dir):
                     continue
-                for fname in ("disk", "diffdisk", "datadisk"):
+                for fname in ("disk", "diffdisk", "basedisk", "datadisk"):
                     fp = os.path.join(inst_dir, fname)
-                    if not os.path.isfile(fp) or os.path.islink(fp):
+                    if not os.path.lexists(fp):
                         continue
                     try:
-                        st = os.lstat(fp)
+                        lst = os.lstat(fp)
                     except OSError:
                         continue
-                    alloc = int(getattr(st, "st_blocks", 0)) * 512
-                    logical = int(st.st_size)
+                    is_sym = os.path.islink(fp) or inst_is_link or base_is_link
+                    if is_sym:
+                        try:
+                            target = os.path.realpath(fp)
+                            tst = os.stat(fp)
+                        except OSError:
+                            continue
+                        if not os.path.isfile(target):
+                            continue
+                        blocks = getattr(tst, "st_blocks", None)
+                        t_alloc = int(blocks) * 512 if blocks is not None else int(tst.st_size)
+                        t_logical = int(tst.st_size)
+                        same_dev = home_dev is not None and tst.st_dev == home_dev
+                        if not same_dev:
+                            external_alloc += t_alloc
+                            external_disks.append(
+                                {
+                                    "kind": kind,
+                                    "instance": inst,
+                                    "file": fname,
+                                    "path": fp,
+                                    "target": target,
+                                    "same_device": False,
+                                    "local_allocated_bytes": 0,
+                                    "target_allocated_bytes": t_alloc,
+                                    "logical_bytes": t_logical,
+                                }
+                            )
+                        continue
+                    if not os.path.isfile(fp):
+                        continue
+                    if home_dev is not None and (lst.st_dev != home_dev or inst_lst.st_dev != home_dev or base_dev != home_dev):
+                        blocks = getattr(lst, "st_blocks", None)
+                        t_alloc = int(blocks) * 512 if blocks is not None else int(lst.st_size)
+                        external_alloc += t_alloc
+                        external_disks.append(
+                            {
+                                "kind": kind,
+                                "instance": inst,
+                                "file": fname,
+                                "path": fp,
+                                "target": os.path.realpath(fp),
+                                "same_device": False,
+                                "local_allocated_bytes": 0,
+                                "target_allocated_bytes": t_alloc,
+                                "logical_bytes": int(lst.st_size),
+                            }
+                        )
+                        continue
+                    alloc = int(getattr(lst, "st_blocks", 0)) * 512
+                    logical = int(lst.st_size)
                     # Conservative sparse trim estimate when allocated blocks exceed 8 GiB.
                     est = int(max(0, alloc - 8 * 1024**3) * 0.4) if alloc > 8 * 1024**3 else 0
                     total_alloc += alloc
@@ -619,6 +688,7 @@ def _probe_vm_sparse_disks() -> dict[str, Any]:
                             "kind": kind,
                             "instance": inst,
                             "file": fname,
+                            "same_device": True,
                             "allocated_bytes": alloc,
                             "logical_bytes": logical,
                             "reclaim_est_bytes": est,
@@ -629,7 +699,9 @@ def _probe_vm_sparse_disks() -> dict[str, Any]:
     return {
         "status": "ok",
         "disks": disks,
+        "external_disks": external_disks,
         "total_allocated_bytes": total_alloc,
+        "external_allocated_bytes": external_alloc,
         "reclaim_est_bytes": reclaim_est,
     }
 

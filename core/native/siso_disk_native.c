@@ -7959,12 +7959,16 @@ static bool is_vm_disk_name(const char *name) {
     return false;
 }
 
-static void scan_vm_disks_walk(const char *dir, int depth, int max_depth, deadline_t *dl, vm_disk_list_t *out) {
+static void scan_vm_disks_walk(const char *dir, int depth, int max_depth, uint64_t root_dev, deadline_t *dl, vm_disk_list_t *out) {
     if (deadline_expired(dl)) return;
-    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-    if (depth > 0) flags |= O_NOFOLLOW;
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
     int dfd = open(dir, flags);
     if (dfd < 0) return;
+    struct stat dir_st;
+    if (fstat(dfd, &dir_st) != 0 || (root_dev != 0 && (uint64_t)dir_st.st_dev != root_dev)) {
+        close(dfd);
+        return;
+    }
 
     DIR *dp = fdopendir(dfd);
     if (!dp) {
@@ -7982,12 +7986,13 @@ static void scan_vm_disks_walk(const char *dir, int depth, int max_depth, deadli
         }
         struct stat st;
         if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (root_dev != 0 && (uint64_t)st.st_dev != root_dev) continue;
 
         if (S_ISDIR(st.st_mode)) {
             if (depth < max_depth) {
                 char *child = path_join_alloc(dir, name);
                 if (child) {
-                    scan_vm_disks_walk(child, depth + 1, max_depth, dl, out);
+                    scan_vm_disks_walk(child, depth + 1, max_depth, root_dev, dl, out);
                     free(child);
                 }
             }
@@ -8359,13 +8364,17 @@ static int cmd_fast_audit(int argc, char **argv) {
     char **vm_roots = calloc(max_vm_roots, sizeof(char *));
     size_t n_vm_roots = 0;
 
+    struct stat home_st;
+    uint64_t home_dev = (lstat(home, &home_st) == 0) ? (uint64_t)home_st.st_dev : 0ULL;
+
     if (vm_roots) {
         const char *home_vm_rels[2] = { ".lima", ".colima" };
         for (int i = 0; i < 2; i++) {
             char p[PATH_MAX];
             struct stat st;
             if (path_join_buf(p, sizeof(p), home, home_vm_rels[i]) &&
-                stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+                lstat(p, &st) == 0 && S_ISDIR(st.st_mode) &&
+                (home_dev == 0 || (uint64_t)st.st_dev == home_dev)) {
                 char *rp = resolve_realpath_or_dup(p);
                 if (rp) {
                     if (!path_list_contains(vm_roots, n_vm_roots, rp)) {
@@ -8380,7 +8389,7 @@ static int cmd_fast_audit(int argc, char **argv) {
             char p[PATH_MAX];
             struct stat st;
             if (path_join_buf(p, sizeof(p), extra_roots[i], "_data/lima") &&
-                stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+                lstat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
                 char *rp = resolve_realpath_or_dup(p);
                 if (rp) {
                     if (!path_list_contains(vm_roots, n_vm_roots, rp)) {
@@ -8396,7 +8405,9 @@ static int cmd_fast_audit(int argc, char **argv) {
     vm_disk_list_t vm_disks;
     memset(&vm_disks, 0, sizeof(vm_disks));
     for (size_t i = 0; i < n_vm_roots && !deadline_expired(&dl); i++) {
-        scan_vm_disks_walk(vm_roots[i], 0, 4, &dl, &vm_disks);
+        struct stat vr_st;
+        uint64_t vr_dev = (lstat(vm_roots[i], &vr_st) == 0) ? (uint64_t)vr_st.st_dev : home_dev;
+        scan_vm_disks_walk(vm_roots[i], 0, 4, vr_dev, &dl, &vm_disks);
     }
 
     uint64_t swap_total = 0, swap_used = 0;

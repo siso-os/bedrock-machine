@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import glob
 import json
 import os
 import platform
@@ -58,6 +59,7 @@ from disk_os.scanner import (
     _git_mtime_sig,
     _git_ro,
     _has_allowlisted_build_dir,
+    _is_db_file,
     _is_sensitive_ignored,
     _resolve_git_dir,
     discover_live_proc_paths,
@@ -374,10 +376,17 @@ def worktree_activity_ns(wt_path: str) -> tuple[int | None, str]:
     return (newest, source)
 
 
-def _worktree_newest_activity(wt_path: str, policy: Policy, cutoff_ns: int) -> tuple[int | None, str]:
+def _worktree_newest_activity(
+    wt_path: str,
+    policy: Policy,
+    cutoff_ns: int,
+    *,
+    deadline: float | None = None,
+) -> tuple[int | None, str]:
     """(newest activity ns, source) across worktree-scoped git signals and non-hibernation source files.
 
-    Short-circuits as soon as anything newer than `cutoff_ns` is found. An unreadable walk counts as activity.
+    Short-circuits as soon as anything newer than `cutoff_ns` is found. An unreadable walk or exceeded
+    deadline fails closed as active so nothing is touched without a complete check.
     """
     newest, source = worktree_activity_ns(wt_path)
     if newest is None:
@@ -385,35 +394,40 @@ def _worktree_newest_activity(wt_path: str, policy: Policy, cutoff_ns: int) -> t
     if newest > cutoff_ns:
         return (newest, source)
 
-    # Walk non-hibernation source files to catch edits in subdirectories without `git add`.
+    # Iterative os.scandir walk skips hibernation dirs and avoids per-file path.join + extra stat overhead.
     hib_skip = set(policy.hibernation_dirs) | {".git"}
-    walk_failed = False
-
-    def _on_err(_err: OSError) -> None:
-        nonlocal walk_failed
-        walk_failed = True
-
-    for cur, dirs, files in os.walk(wt_path, topdown=True, followlinks=False, onerror=_on_err):
-        dirs[:] = [d for d in dirs if d not in hib_skip]
+    stack = [wt_path]
+    checked = 0
+    while stack:
+        if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+            return (cutoff_ns + 1, "budget-exceeded")
+        cur = stack.pop()
         try:
             dm = os.lstat(cur).st_mtime_ns
             if dm > newest:
                 newest, source = dm, "file-walk"
                 if newest > cutoff_ns:
                     return (newest, source)
+            with os.scandir(cur) as it:
+                for entry in it:
+                    checked += 1
+                    if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+                        return (cutoff_ns + 1, "budget-exceeded")
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name not in hib_skip:
+                                stack.append(entry.path)
+                            continue
+                        fm = entry.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        return (cutoff_ns + 1, "walk-error")
+                    if fm > newest:
+                        newest, source = fm, "file-walk"
+                        if newest > cutoff_ns:
+                            return (newest, source)
         except OSError:
             return (cutoff_ns + 1, "walk-error")
-        for fn in files:
-            try:
-                fm = os.lstat(os.path.join(cur, fn)).st_mtime_ns
-                if fm > newest:
-                    newest, source = fm, "file-walk"
-                    if newest > cutoff_ns:
-                        return (newest, source)
-            except OSError:
-                return (cutoff_ns + 1, "walk-error")
-    if walk_failed:
-        return (cutoff_ns + 1, "walk-error")
     return (newest, source)
 
 
@@ -854,14 +868,35 @@ def _versioned_cache_dir_is_safe(
     return (True, "ok", total)
 
 
+def _collect_pinned_symlink_targets(pin_dirs: Iterable[str]) -> set[str]:
+    """Resolve realpaths of symlink targets inside `pin_dirs` (e.g. ~/.local/bin) so active version binaries stay pinned."""
+    pinned: set[str] = set()
+    for raw_dir in pin_dirs:
+        d = os.path.normpath(os.path.expanduser(str(raw_dir)))
+        if not os.path.isdir(d):
+            continue
+        try:
+            with os.scandir(d) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            pinned.add(os.path.realpath(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return pinned
+
+
 def prune_versioned_caches(
     policy: Policy,
     store: LeaseStore | None,
     dry_run: bool = True,
     budget_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Keep the newest `keep` direct child dirs under each `policy.cache_keep_latest` root (plus all open/protected ones)."""
+    """Keep the newest `keep` direct child dirs (or files when `allow_files=True`) under each `policy.cache_keep_latest` root."""
     deadline = time.monotonic() + max(0.0, budget_s)
+    now = time.time()
     my_uid = os.getuid()
     removed: list[dict[str, Any]] = []
     kept: list[dict[str, Any]] = []
@@ -914,6 +949,9 @@ def prune_versioned_caches(
         keep = rule.get("keep")
         skip_open = rule.get("skip_open", True)
         allow_git_cache = rule.get("allow_git_cache", False)
+        allow_files = rule.get("allow_files", False)
+        min_age_hours = float(rule.get("min_age_hours", 0.0) or 0.0)
+        raw_pin_dirs = rule.get("pin_symlink_dirs")
         if (
             not isinstance(raw_root, str)
             or not raw_root.strip()
@@ -921,6 +959,7 @@ def prune_versioned_caches(
             or keep < 1
             or not isinstance(skip_open, bool)
             or not isinstance(allow_git_cache, bool)
+            or not isinstance(allow_files, bool)
         ):
             _skip(str(raw_root or ""), "invalid-entry")
             continue
@@ -945,7 +984,13 @@ def prune_versioned_caches(
         except OSError:
             continue
 
-        eligible: list[tuple[float, str, str, os.stat_result, int]] = []
+        pin_dirs = raw_pin_dirs if isinstance(raw_pin_dirs, list) else (
+            [os.path.expanduser("~/.local/bin")] if allow_files else []
+        )
+        pinned_targets = _collect_pinned_symlink_targets(pin_dirs) if pin_dirs else set()
+        age_cutoff = now - min_age_hours * 3600.0 if min_age_hours > 0 else None
+
+        eligible: list[tuple[float, str, str, os.stat_result, int, bool]] = []
         for entry in entries:
             if time.monotonic() > deadline:
                 truncated = True
@@ -959,17 +1004,22 @@ def prune_versioned_caches(
             if stat_mod.S_ISLNK(est.st_mode):
                 _skip(cand, "symlink-refused")
                 continue
-            if not stat_mod.S_ISDIR(est.st_mode):
+            is_dir = stat_mod.S_ISDIR(est.st_mode)
+            is_reg = stat_mod.S_ISREG(est.st_mode)
+            if not is_dir and not (allow_files and is_reg):
                 _skip(cand, "not-a-directory")
                 continue
             if est.st_uid != my_uid:
                 _skip(cand, "entry-not-owned-by-uid")
                 continue
-            if est.st_dev != root_st.st_dev or os.path.ismount(cand):
+            if est.st_dev != root_st.st_dev or (is_dir and os.path.ismount(cand)):
                 _skip(cand, "mountpoint-or-xdev")
                 continue
             if policy.classify(real_cand)[0] == "L0":
                 _skip(cand, "sacred-L0")
+                continue
+            if real_cand in pinned_targets:
+                _skip(cand, "symlink-pinned")
                 continue
             if store is not None and (leased is None or any(real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep) for lp in leased)) and store.active_owners_for_path(real_cand):
                 _skip(cand, "active-lease")
@@ -984,53 +1034,80 @@ def prune_versioned_caches(
                 if any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
                     _skip(cand, "live-process")
                     continue
-            safe, why, sz = _versioned_cache_dir_is_safe(
-                cand,
-                root_st.st_dev,
-                policy,
-                deadline=deadline,
-                allow_git_cache=allow_git_cache,
-            )
-            if not safe:
-                if why == "budget-exceeded":
-                    truncated = True
-                    break
-                _skip(cand, why)
-                continue
-            eligible.append((est.st_mtime, entry.name, real_cand, est, sz))
+            if is_dir:
+                safe, why, sz = _versioned_cache_dir_is_safe(
+                    cand,
+                    root_st.st_dev,
+                    policy,
+                    deadline=deadline,
+                    allow_git_cache=allow_git_cache,
+                )
+                if not safe:
+                    if why == "budget-exceeded":
+                        truncated = True
+                        break
+                    _skip(cand, why)
+                    continue
+            else:
+                if is_sensitive_filename(entry.name):
+                    _skip(cand, f"sensitive-file:{entry.name}")
+                    continue
+                sz = est.st_size
+            eligible.append((est.st_mtime, entry.name, real_cand, est, sz, is_dir))
 
         eligible.sort(key=lambda row: (row[0], row[1]), reverse=True)
-        for mtime, name, real_cand, _est, sz in eligible[:keep]:
+        for mtime, name, real_cand, _est, sz, _is_dir in eligible[:keep]:
             kept.append({"path": real_cand, "bytes": sz, "mtime": mtime})
 
         root_removed_paths: list[str] = []
         root_removed_bytes = 0
-        for mtime, name, real_cand, est, sz in eligible[keep:]:
-            if time.monotonic() > deadline:
-                truncated = True
-                break
-            if not dry_run:
-                if skip_open and (time.monotonic() - live_ts) >= 1.0:
-                    live_now, live_ok = collect_live_and_mapped_paths(open_roots)
-                    live_ts = time.monotonic()
-                if skip_open and not live_ok:
-                    _skip(real_cand, "live-probe-unavailable")
+        rfd: int | None = None
+        if not dry_run and any(not row[5] for row in eligible[keep:]):
+            try:
+                rfd = os.open(real_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            except OSError as exc:
+                _skip(real_root, f"open-root-failed:{exc}")
+                continue
+        try:
+            for mtime, name, real_cand, est, sz, is_dir in eligible[keep:]:
+                if time.monotonic() > deadline:
+                    truncated = True
+                    break
+                if age_cutoff is not None and mtime > age_cutoff:
+                    _skip(real_cand, "too-new")
                     continue
-                if skip_open and any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
-                    _skip(real_cand, "live-process")
-                    continue
-                if store is not None and store.active_owners_for_path(real_cand):
-                    _skip(real_cand, "active-lease")
-                    continue
-                try:
-                    safe_rmdir_beneath(real_root, name, root_st.st_dev, est.st_ino)
-                except (OSError, FsOpError) as exc:
-                    _skip(real_cand, f"rmdir-failed:{exc}")
-                    continue
-                root_removed_paths.append(real_cand)
-                root_removed_bytes += sz
-            reclaimed += sz
-            removed.append({"path": real_cand, "bytes": sz, "mtime": mtime})
+                if not dry_run:
+                    if skip_open and (time.monotonic() - live_ts) >= 1.0:
+                        live_now, live_ok = collect_live_and_mapped_paths(open_roots)
+                        live_ts = time.monotonic()
+                    if skip_open and not live_ok:
+                        _skip(real_cand, "live-probe-unavailable")
+                        continue
+                    if skip_open and any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
+                        _skip(real_cand, "live-process")
+                        continue
+                    if store is not None and store.active_owners_for_path(real_cand):
+                        _skip(real_cand, "active-lease")
+                        continue
+                    try:
+                        if is_dir:
+                            safe_rmdir_beneath(real_root, name, root_st.st_dev, est.st_ino)
+                        else:
+                            assert rfd is not None
+                            st_check = os.lstat(name, dir_fd=rfd)
+                            if st_check.st_dev != root_st.st_dev or st_check.st_ino != est.st_ino:
+                                raise FsOpError("inode changed before versioned file unlink (TOCTOU)", 4)
+                            os.unlink(name, dir_fd=rfd)
+                    except (OSError, FsOpError) as exc:
+                        _skip(real_cand, f"rmdir-failed:{exc}")
+                        continue
+                    root_removed_paths.append(real_cand)
+                    root_removed_bytes += sz
+                reclaimed += sz
+                removed.append({"path": real_cand, "bytes": sz, "mtime": mtime})
+        finally:
+            if rfd is not None:
+                os.close(rfd)
 
         if not dry_run and root_removed_paths and store is not None:
             store.record_receipt(
@@ -1041,7 +1118,8 @@ def prune_versioned_caches(
                 dest_kind="dropped-versioned-cache",
                 dest_ref=real_root,
                 proofs=[
-                    {"check": "cache-keep-latest", "root": real_root, "keep": keep, "skip_open": skip_open},
+                    {"check": "cache-keep-latest", "root": real_root, "keep": keep, "skip_open": skip_open,
+                     "allow_files": allow_files},
                     {"check": "zero-git-sensitive-mount-L0", "count": len(root_removed_paths),
                      "bytes": root_removed_bytes, "sample": root_removed_paths[:10]},
                 ],
@@ -1054,6 +1132,354 @@ def prune_versioned_caches(
         "reclaimed_bytes": reclaimed,
         "removed": removed[:50],
         "kept": kept[:50],
+        "skipped": skipped[:50],
+        "skipped_reasons": skipped_reasons,
+        "truncated": truncated,
+    }
+
+
+def _plugin_active_tokens(plugins_root: str) -> tuple[bool, str, set[str]]:
+    """Fail-closed read of `installed_plugins.json` + sibling `settings.json` returning active plugin tokens."""
+    manifest_path = os.path.join(plugins_root, "installed_plugins.json")
+    if not os.path.isfile(manifest_path) or os.path.islink(manifest_path):
+        return (False, "missing-installed-plugins-manifest", set())
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError):
+        return (False, "unreadable-installed-plugins-manifest", set())
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("plugins"), dict):
+        return (False, "invalid-installed-plugins-manifest", set())
+
+    raw_keys: list[str] = [str(k) for k in manifest["plugins"].keys() if isinstance(k, str) and k.strip()]
+    settings_path = os.path.join(os.path.dirname(plugins_root), "settings.json")
+    if os.path.lexists(settings_path):
+        if os.path.islink(settings_path) or not os.path.isfile(settings_path):
+            return (False, "invalid-settings-json", set())
+        try:
+            with open(settings_path, "r", encoding="utf-8") as fh:
+                settings = json.load(fh)
+        except (OSError, ValueError):
+            return (False, "unreadable-settings-json", set())
+        if not isinstance(settings, dict):
+            return (False, "invalid-settings-json", set())
+        enabled = settings.get("enabledPlugins")
+        if enabled is not None:
+            if not isinstance(enabled, dict):
+                return (False, "invalid-enabled-plugins", set())
+            for k, v in enabled.items():
+                if isinstance(k, str) and k.strip() and v is not False:
+                    raw_keys.append(k)
+
+    tokens: set[str] = set()
+    for key in raw_keys:
+        low = key.strip().lower()
+        norm = re.sub(r"[^a-z0-9]+", "-", low).strip("-")
+        if low:
+            tokens.add(low)
+        if norm:
+            tokens.add(norm)
+        for part in re.split(r"[@/:]+", low):
+            pnorm = re.sub(r"[^a-z0-9]+", "-", part).strip("-")
+            if len(pnorm) >= 3:
+                tokens.add(pnorm)
+    return (True, "ok", tokens)
+
+
+def _plugin_dir_matches_active(dir_name: str, active_tokens: set[str]) -> bool:
+    if not active_tokens:
+        return False
+    low = dir_name.strip().lower()
+    norm = re.sub(r"[^a-z0-9]+", "-", low).strip("-")
+    if low in active_tokens or norm in active_tokens:
+        return True
+    return any(tok and (tok == norm or tok in norm or norm in tok) for tok in active_tokens)
+
+
+def _orphan_plugin_dir_is_safe(
+    entry_path: str,
+    root_dev: int,
+    policy: Policy,
+    cutoff: float,
+    max_entries: int = 50_000,
+    deadline: float | None = None,
+) -> tuple[bool, str, int, float]:
+    """Fail-closed walk of an uninstalled plugin's data dir (allows plugin's own offline .db/.sqlite, refuses secrets/.git/L0)."""
+    try:
+        st = os.lstat(entry_path)
+    except OSError as exc:
+        return (False, f"lstat-error:{exc}", 0, time.time())
+    if stat_mod.S_ISLNK(st.st_mode):
+        return (False, "symlink-refused", 0, time.time())
+    if not stat_mod.S_ISDIR(st.st_mode):
+        return (False, "not-a-directory", 0, time.time())
+    if st.st_dev != root_dev or os.path.ismount(entry_path):
+        return (False, "mountpoint-or-xdev", 0, time.time())
+    if policy.classify(entry_path)[0] == "L0":
+        return (False, "sacred-L0", 0, time.time())
+
+    newest_mtime = st.st_mtime
+    if newest_mtime > cutoff:
+        return (False, "recent-activity", 0, newest_mtime)
+
+    real_entry = os.path.realpath(entry_path)
+    sacred_inside = [sp for sp in policy.sacred_paths if sp == real_entry or sp.startswith(real_entry + os.sep)]
+    if any(sp == real_entry for sp in sacred_inside):
+        return (False, "sacred-L0", 0, newest_mtime)
+    sacred_dot = frozenset(n for n in DEFAULT_SACRED_BASENAMES if n.startswith("."))
+
+    total = 0
+    seen = 0
+    walk_failed = False
+
+    def _on_err(_err: OSError) -> None:
+        nonlocal walk_failed
+        walk_failed = True
+
+    for cur, dirs, files in os.walk(real_entry, topdown=True, followlinks=False, onerror=_on_err):
+        if deadline is not None and time.monotonic() > deadline:
+            return (False, "budget-exceeded", 0, newest_mtime)
+        if walk_failed:
+            return (False, "unreadable-dir-fail-closed", 0, newest_mtime)
+        if ".git" in dirs or ".git" in files:
+            return (False, "contains-git-checkout", 0, newest_mtime)
+        for d in dirs:
+            seen += 1
+            if seen > max_entries:
+                return (False, "exceeds-walk-cap", 0, newest_mtime)
+            if d in sacred_dot:
+                return (False, "contains-L0", 0, newest_mtime)
+            dp = os.path.join(cur, d)
+            try:
+                dst = os.lstat(dp)
+            except OSError:
+                return (False, "unreadable-subdir", 0, newest_mtime)
+            if stat_mod.S_ISLNK(dst.st_mode) or dst.st_dev != root_dev or os.path.ismount(dp):
+                return (False, "nested-mount-or-symlink", 0, newest_mtime)
+            if sacred_inside and any(dp == sp or dp.startswith(sp + os.sep) for sp in sacred_inside):
+                return (False, "contains-L0", 0, newest_mtime)
+            if dst.st_mtime > newest_mtime:
+                newest_mtime = dst.st_mtime
+                if newest_mtime > cutoff:
+                    return (False, "recent-descendant-file", 0, newest_mtime)
+        for fn in files:
+            seen += 1
+            if seen > max_entries:
+                return (False, "exceeds-walk-cap", 0, newest_mtime)
+            fp = os.path.join(cur, fn)
+            low = fn.lower()
+            is_plugin_db = _is_db_file(fn) or low.endswith((
+                ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+                ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+                ".db-wal", ".db-shm", ".db-journal",
+            ))
+            if _is_sensitive_ignored(fn) and not is_plugin_db:
+                return (False, f"sensitive-secret:{fn}", 0, newest_mtime)
+            try:
+                fst = os.lstat(fp)
+            except OSError:
+                return (False, "unreadable-file", 0, newest_mtime)
+            if stat_mod.S_ISLNK(fst.st_mode) or stat_mod.S_ISSOCK(fst.st_mode) or stat_mod.S_ISFIFO(fst.st_mode):
+                return (False, "nested-special-or-symlink", 0, newest_mtime)
+            if fst.st_dev != root_dev:
+                return (False, "nested-mount-or-xdev", 0, newest_mtime)
+            if sacred_inside and any(fp == sp or fp.startswith(sp + os.sep) for sp in sacred_inside):
+                return (False, "contains-L0", 0, newest_mtime)
+            total += int(getattr(fst, "st_blocks", 0)) * 512 or fst.st_size
+            if fst.st_mtime > newest_mtime:
+                newest_mtime = fst.st_mtime
+                if newest_mtime > cutoff:
+                    return (False, "recent-descendant-file", 0, newest_mtime)
+    if walk_failed:
+        return (False, "unreadable-dir-fail-closed", 0, newest_mtime)
+    return (True, "ok", total, newest_mtime)
+
+
+def prune_orphan_plugin_data(
+    policy: Policy,
+    store: LeaseStore | None,
+    min_age_hours: float = 48.0,
+    dry_run: bool = True,
+    budget_s: float = 30.0,
+) -> dict[str, Any]:
+    """Reap idle `plugins/data/<plugin>` dirs whose plugin is absent from `installed_plugins.json` and `settings.json`."""
+    deadline = time.monotonic() + max(0.0, budget_s)
+    cutoff = time.time() - max(0.0, min_age_hours) * 3600.0
+    my_uid = os.getuid()
+    removed: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    skipped_reasons: dict[str, int] = {}
+    reclaimed = 0
+    truncated = False
+
+    def _skip(path: str, reason: str) -> None:
+        key = reason.split(":", 1)[0]
+        skipped_reasons[key] = skipped_reasons.get(key, 0) + 1
+        skipped.append({"path": path, "reason": reason})
+
+    if not policy.plugin_roots:
+        return {
+            "dry_run": dry_run,
+            "removed_count": 0,
+            "reclaimed_bytes": 0,
+            "removed": [],
+            "skipped": [],
+            "skipped_reasons": {},
+            "truncated": False,
+        }
+
+    expanded_roots: list[str] = []
+    seen_roots: set[str] = set()
+    for pat in policy.plugin_roots:
+        matches = sorted(glob.glob(os.path.expanduser(pat)))
+        for m in matches:
+            if not os.path.isdir(m) or os.path.islink(m):
+                continue
+            rp = os.path.realpath(m)
+            if rp not in seen_roots:
+                seen_roots.add(rp)
+                expanded_roots.append(rp)
+
+    if not expanded_roots:
+        return {
+            "dry_run": dry_run,
+            "removed_count": 0,
+            "reclaimed_bytes": 0,
+            "removed": [],
+            "skipped": [],
+            "skipped_reasons": {},
+            "truncated": False,
+        }
+
+    data_prefixes = tuple(
+        os.path.join(r, "data") + os.sep
+        for r in expanded_roots
+        if os.path.isdir(os.path.join(r, "data")) and not os.path.islink(os.path.join(r, "data"))
+    )
+    if not data_prefixes:
+        return {
+            "dry_run": dry_run,
+            "removed_count": 0,
+            "reclaimed_bytes": 0,
+            "removed": [],
+            "skipped": [],
+            "skipped_reasons": {},
+            "truncated": False,
+        }
+
+    live_now, live_ok = collect_live_and_mapped_paths(data_prefixes)
+    live_ancestors = _ancestor_set(live_now)
+    service_ancestors = _ancestor_set(discover_service_referenced_paths())
+    leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
+
+    for plugins_root in expanded_roots:
+        if time.monotonic() > deadline:
+            truncated = True
+            break
+        try:
+            root_st = os.lstat(plugins_root)
+        except OSError:
+            continue
+        if root_st.st_uid != my_uid:
+            _skip(plugins_root, "root-not-owned-by-uid")
+            continue
+        ok_manifest, why_manifest, active_tokens = _plugin_active_tokens(plugins_root)
+        if not ok_manifest:
+            _skip(plugins_root, why_manifest)
+            continue
+        data_dir = os.path.join(plugins_root, "data")
+        if not os.path.isdir(data_dir) or os.path.islink(data_dir):
+            continue
+        try:
+            data_st = os.lstat(data_dir)
+            entries = sorted(os.scandir(data_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        if data_st.st_uid != my_uid or data_st.st_dev != root_st.st_dev:
+            _skip(data_dir, "data-dir-owner-or-xdev")
+            continue
+
+        root_removed: list[str] = []
+        root_bytes = 0
+        for entry in entries:
+            if time.monotonic() > deadline:
+                truncated = True
+                break
+            cand = entry.path
+            real_cand = os.path.join(data_dir, entry.name)
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if est.st_uid != my_uid:
+                _skip(cand, "entry-not-owned-by-uid")
+                continue
+            if _plugin_dir_matches_active(entry.name, active_tokens):
+                _skip(cand, "plugin-installed-or-enabled")
+                continue
+            if not live_ok:
+                _skip(cand, "live-probe-unavailable")
+                continue
+            if real_cand in live_ancestors:
+                _skip(cand, "live-process")
+                continue
+            if real_cand in service_ancestors:
+                _skip(cand, "service-referenced")
+                continue
+            if store is not None and (leased is None or any(real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep) for lp in leased)) and store.active_owners_for_path(real_cand):
+                _skip(cand, "active-lease")
+                continue
+            safe, why, sz, _newest = _orphan_plugin_dir_is_safe(
+                cand, data_st.st_dev, policy, cutoff=cutoff, deadline=deadline
+            )
+            if not safe:
+                if why == "budget-exceeded":
+                    truncated = True
+                    break
+                _skip(cand, why)
+                continue
+            if not dry_run:
+                live_now2, live_ok2 = collect_live_and_mapped_paths((data_dir + os.sep,))
+                if not live_ok2:
+                    _skip(cand, "live-probe-unavailable")
+                    continue
+                if real_cand in _ancestor_set(live_now2):
+                    _skip(cand, "live-process")
+                    continue
+                if store is not None and store.active_owners_for_path(real_cand):
+                    _skip(cand, "active-lease")
+                    continue
+                try:
+                    safe_rmdir_beneath(data_dir, entry.name, data_st.st_dev, est.st_ino)
+                except (OSError, FsOpError) as exc:
+                    _skip(cand, f"rmdir-failed:{exc}")
+                    continue
+                root_removed.append(real_cand)
+                root_bytes += sz
+            reclaimed += sz
+            removed.append({"path": real_cand, "plugin": entry.name, "bytes": sz})
+
+        if not dry_run and root_removed and store is not None:
+            store.record_receipt(
+                tenant=_infer_tenant_label(plugins_root),
+                action="PRUNE_ORPHAN_PLUGIN_DATA",
+                level="L1",
+                path=root_removed[0] if len(root_removed) == 1 else data_dir,
+                dest_kind="dropped-orphan-plugin-data",
+                dest_ref=data_dir,
+                proofs=[
+                    {"check": "absent-from-installed-and-enabled-plugins", "manifest": os.path.join(plugins_root, "installed_plugins.json")},
+                    {"check": "age-gt-hours", "hours": min_age_hours},
+                    {"check": "zero-open-fd-map-lease-service-L0-git", "count": len(root_removed),
+                     "bytes": root_bytes, "sample": root_removed[:10]},
+                ],
+            )
+
+    return {
+        "dry_run": dry_run,
+        "removed_count": len(removed),
+        "reclaimed_bytes": reclaimed,
+        "removed": removed[:50],
         "skipped": skipped[:50],
         "skipped_reasons": skipped_reasons,
         "truncated": truncated,
@@ -1097,8 +1523,9 @@ def run_emergency_native_prunes(
     return results
 
 
-def optimize_audit(policy: Policy, usage_folder: str | None = None) -> dict[str, Any]:
+def optimize_audit(policy: Policy, usage_folder: str | None = None, budget_s: float = 20.0) -> dict[str, Any]:
     """Inspect per-project storage kernels & system multipliers; return actionable ranked findings."""
+    deadline = time.monotonic() + max(1.0, budget_s)
     findings: list[dict[str, Any]] = []
     health = detect_engine("/").fs_health("/")
 
@@ -1256,11 +1683,16 @@ def optimize_audit(policy: Policy, usage_folder: str | None = None) -> dict[str,
         )
 
     heavy_caches: list[tuple[str, int]] = []
+    hc_deadline = min(deadline, time.monotonic() + 5.0)
     for wt in discover_worktrees(policy.worktree_roots)[:120]:
+        if time.monotonic() > hc_deadline:
+            break
         for rel_cache in (".next/cache", "target", ".turbo"):
+            if time.monotonic() > hc_deadline:
+                break
             cp = os.path.join(wt, rel_cache)
             if os.path.isdir(cp) and not os.path.islink(cp):
-                sz, _, _ = _bounded_tree_size(cp, time.monotonic() + 0.15)
+                sz, _, _ = _bounded_tree_size(cp, min(hc_deadline, time.monotonic() + 0.15))
                 if sz >= 500 * 1024**2:
                     heavy_caches.append((cp, sz))
     if heavy_caches:
@@ -1278,11 +1710,14 @@ def optimize_audit(policy: Policy, usage_folder: str | None = None) -> dict[str,
         )
 
     looked: dict[str, bool] = {}
-    findings.extend(git_pack_churn_findings(policy, looked=looked))
+    if time.monotonic() < deadline:
+        findings.extend(git_pack_churn_findings(policy, looked=looked))
+    else:
+        looked["all"] = False
     # Issues of these kinds close once their finding is gone; the duplicate check always looks everywhere.
-    closes = ["git:duplicate-clone:", "git:stale-or-rogue-worktrees"] + (["git:pack-churn-unprotected:"] if looked["all"] else [])
+    closes = ["git:duplicate-clone:", "git:stale-or-rogue-worktrees"] + (["git:pack-churn-unprotected:"] if looked.get("all") else [])
 
-    dup_report = audit_duplicate_repos(policy)
+    dup_report = audit_duplicate_repos(policy) if time.monotonic() < deadline else {"duplicate_clones": [], "rogue_primary_worktrees": []}
     for dup in dup_report["duplicate_clones"]:
         paths = ", ".join(c["path"] for c in dup["clones"])
         findings.append(
@@ -1326,7 +1761,11 @@ def optimize_audit(policy: Policy, usage_folder: str | None = None) -> dict[str,
     }
 
 
-def lane_dirty_save_files(wt_real: str, policy: Policy) -> list[str]:
+def lane_dirty_save_files(
+    wt_real: str,
+    policy: Policy,
+    dir_cache: dict[str, list[str]] | None = None,
+) -> list[str]:
     """Files `lane-dirty-save` wrote for this lane in `<house>/_data/dirty-save/` (`<slug>__<sha8>.*`).
 
     The key is the lane path relative to its worktree root with every run of other characters squeezed to `_`.
@@ -1336,9 +1775,16 @@ def lane_dirty_save_files(wt_real: str, policy: Policy) -> list[str]:
     if not house:
         return []
     ds = os.path.join(house, "_data", "dirty-save")
-    try:
-        names = os.listdir(ds)
-    except OSError:
+    if dir_cache is not None and ds in dir_cache:
+        names = dir_cache[ds]
+    else:
+        try:
+            names = os.listdir(ds)
+        except OSError:
+            names = []
+        if dir_cache is not None:
+            dir_cache[ds] = names
+    if not names:
         return []
     rels: set[str] = set()
     for root in policy.worktree_roots:
@@ -1466,6 +1912,8 @@ def run_autopilot(
     floor_bytes: int | None = None,
     free_bytes: int | None = None,
     compress_budget_s: float = COMPRESS_BUDGET_S,
+    budget_s: float | None = None,
+    skip_audit: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed autonomous cleanup cycle with per-phase locking.
 
@@ -1483,6 +1931,16 @@ def run_autopilot(
     lock_file = os.path.join(state_dir, "run.lock")
     heavy_lock_file = os.path.join(state_dir, "heavy.lock")
     t0 = time.monotonic()
+    overall_deadline = (t0 + max(0.0, budget_s)) if budget_s is not None else None
+
+    def _rem(cap: float) -> float:
+        if overall_deadline is None:
+            return cap
+        return max(0.0, min(cap, overall_deadline - time.monotonic()))
+
+    def _budget_left() -> bool:
+        return overall_deadline is None or time.monotonic() < overall_deadline
+
     dry_run = not apply
     host = machine or socket.gethostname()
     health_before = detect_engine("/").fs_health("/")
@@ -1523,34 +1981,62 @@ def run_autopilot(
         "skipped_reasons": {},
         "truncated": False,
     }
+    plugin_res: dict[str, Any] = {
+        "dry_run": dry_run,
+        "removed_count": 0,
+        "reclaimed_bytes": 0,
+        "removed": [],
+        "skipped": [],
+        "skipped_reasons": {},
+        "truncated": False,
+    }
     with _phase_lock(lock_file, apply):
-        l1_res = prune_l1_caches(policy, store, min_age_hours=cache_age_hours, dry_run=dry_run)
-        if policy.cache_keep_latest:
+        l1_res = prune_l1_caches(policy, store, min_age_hours=cache_age_hours, dry_run=dry_run, budget_s=_rem(45.0))
+        if policy.cache_keep_latest and _budget_left():
             try:
-                vc_res = prune_versioned_caches(policy, store, dry_run=dry_run)
+                vc_res = prune_versioned_caches(policy, store, dry_run=dry_run, budget_s=_rem(60.0))
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"versioned-cache:{exc}")
+        if policy.plugin_roots and _budget_left():
+            try:
+                plugin_res = prune_orphan_plugin_data(
+                    policy,
+                    store,
+                    min_age_hours=min(48.0, min_idle_hours) if escalated else 48.0,
+                    dry_run=dry_run,
+                    budget_s=_rem(30.0),
+                )
+            except (OSError, FsOpError) as exc:
+                step_errors.append(f"orphan-plugins:{exc}")
     finish("cache")
-    with _phase_lock(lock_file, apply):
-        eph_res = prune_ephemeral_sessions(policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run)
+    eph_res: dict[str, Any] = {"pruned_count": 0, "reclaimed_bytes": 0, "held_count": 0, "pruned": [], "held": []}
+    if _budget_left():
+        with _phase_lock(lock_file, apply):
+            eph_cap = _rem(10.0 if dry_run else 25.0) if overall_deadline is not None else None
+            eph_res = prune_ephemeral_sessions(
+                policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run,
+                budget_s=eph_cap,
+            )
     finish("sessions")
     # v2.9 stages record a phase only when the policy enables them, so older policies keep identical windows.
     scr_res: dict[str, Any] = {"reaped_count": 0, "rescued_count": 0, "held_count": 0, "reclaimed_bytes": 0}
-    if policy.scratch_roots:
+    if policy.scratch_roots and _budget_left():
         with _phase_lock(lock_file, apply):
             try:
                 scr_res = sweep_scratch(policy, store, apply=apply, max_entries=max_scratch_entries,
-                                        file_issues=file_issues, issues_path=issues_path, machine=host)
+                                        file_issues=file_issues, issues_path=issues_path, machine=host,
+                                        budget_s=_rem(60.0) if overall_deadline is not None else None)
             except (OSError, FsOpError, SafetyRefusal, LeaseError) as exc:
                 step_errors.append(f"scratch:{exc}")
         finish("scratch")
     tmp_before = max_used_pct(tmpfs_roots_health(policy)) if policy.tmp_roots else None
     tmp_res: dict[str, Any] = {"reaped_count": 0, "reaped_bytes": 0, "rescued_count": 0, "rescued_bytes": 0,
                                "held_count": 0, "held_bytes": 0}
-    if policy.tmp_roots:
+    if policy.tmp_roots and _budget_left():
         with _phase_lock(lock_file, apply):
             try:
-                tmp_res = sweep_tmp(policy, store, apply=apply, short=escalated)
+                tmp_res = sweep_tmp(policy, store, apply=apply, short=escalated,
+                                    budget_s=_rem(45.0) if overall_deadline is not None else None)
             except (OSError, FsOpError) as exc:
                 step_errors.append(f"tmp:{exc}")
         finish("tmp")
@@ -1558,27 +2044,28 @@ def run_autopilot(
     git_res: dict[str, Any] = {"removed_count": 0, "reclaimed_bytes": 0, "removed": [], "held": []}
     merged: dict[str, Any] = {"repos": [], "freed_bytes": 0}
     thinned: dict[str, Any] = {"repos": [], "freed_bytes": 0}
-    with _phase_lock(lock_file, apply):
-        try:
-            git_res = prune_git_garbage(policy, store, min_age_hours=git_garbage_age_hours, dry_run=dry_run)
-        except (OSError, FsOpError) as exc:
-            step_errors.append(f"git-garbage:{exc}")
-        try:
-            merged = merge_small_packs(policy, store, dry_run=dry_run)
-        except OSError as exc:
-            step_errors.append(f"git-packs:{exc}")
-        step_errors += [f"git-packs:{r['path']}:{r['error']}" for r in merged["repos"] if "error" in r]
-        if apply and policy.thin_clones and _due(store, THIN_STAMP, 7 * 86400.0):
-            thinned = thin_clones(policy, store, dry_run=False)
-            step_errors += [f"thin:{r['path']}:{r['error']}" for r in thinned["repos"] if "error" in r]
+    if _budget_left():
+        with _phase_lock(lock_file, apply):
+            try:
+                git_res = prune_git_garbage(policy, store, min_age_hours=git_garbage_age_hours, dry_run=dry_run)
+            except (OSError, FsOpError) as exc:
+                step_errors.append(f"git-garbage:{exc}")
+            try:
+                merged = merge_small_packs(policy, store, dry_run=dry_run)
+            except OSError as exc:
+                step_errors.append(f"git-packs:{exc}")
+            step_errors += [f"git-packs:{r['path']}:{r['error']}" for r in merged["repos"] if "error" in r]
+            if apply and policy.thin_clones and _due(store, THIN_STAMP, 7 * 86400.0):
+                thinned = thin_clones(policy, store, dry_run=False)
+                step_errors += [f"thin:{r['path']}:{r['error']}" for r in thinned["repos"] if "error" in r]
     finish("git")
     squeezed: dict[str, Any] = {"folders": [], "freed_bytes": 0}
-    if apply and policy.compress_folders and compress_budget_s > 0:
+    if apply and policy.compress_folders and compress_budget_s > 0 and _budget_left():
         with _phase_lock(heavy_lock_file, apply):
             try:
                 with _skip_already_compressed_files():
                     squeezed = compress_folders(
-                        policy, store, dry_run=False, budget_s=compress_budget_s, low=escalated
+                        policy, store, dry_run=False, budget_s=_rem(compress_budget_s), low=escalated
                     )
             except (OSError, subprocess.SubprocessError) as exc:
                 step_errors.append(f"compress:{exc}")
@@ -1592,42 +2079,44 @@ def run_autopilot(
         deferred = memory_pressure_reasons(mem)
         if mem.get("mem_avail_bytes") is None:
             deferred.append("ram-unknown")
-    if policy.dedupe_groups and dedupe_budget_s > 0 and not deferred:
+    if policy.dedupe_groups and dedupe_budget_s > 0 and not deferred and _budget_left():
         with _phase_lock(heavy_lock_file, apply):
             try:
-                dd_res = dedupe_policy_groups(policy, apply=apply, budget_s=dedupe_budget_s)
+                dd_res = dedupe_policy_groups(policy, apply=apply, budget_s=_rem(dedupe_budget_s))
             except OSError as exc:
                 step_errors.append(f"dedupe:{exc}")
     finish("dedupe")
-    with _phase_lock(lock_file, apply):
-        run_native_now = escalated or (
-            apply and bool(policy.native_prunes) and _due(store, NATIVE_PRUNE_STAMP, 86400.0)
-        )
-        native_res = run_native_prunes(policy, dry_run=dry_run) if run_native_now else []
-        eff_free = free_bytes if free_bytes is not None else health_before.df_free_bytes
-        if apply and free_bytes is None and policy.emergency_native_prunes and floor_bytes is not None:
-            try:
-                live_free = _phase_free()
-                if live_free is not None:
-                    eff_free = live_free
-            except OSError:
-                pass
-        emergency_native_res: list[dict[str, Any]] = []
-        if (
-            policy.emergency_native_prunes
-            and floor_bytes is not None
-            and eff_free < floor_bytes
-            and is_urgent(policy, eff_free, floor_bytes)
-        ):
-            try:
-                emergency_native_res = run_emergency_native_prunes(policy, dry_run=dry_run, timeout_s=120.0)
-                step_errors += [
-                    f"emergency-native:{' '.join(n['cmd'])[:60]}:{n.get('error') or n.get('rc')}"
-                    for n in emergency_native_res
-                    if n.get("status") in ("error", "failed")
-                ]
-            except Exception as exc:
-                step_errors.append(f"emergency-native:{exc}")
+    native_res: list[dict[str, Any]] = []
+    emergency_native_res: list[dict[str, Any]] = []
+    if _budget_left():
+        with _phase_lock(lock_file, apply):
+            run_native_now = escalated or (
+                apply and bool(policy.native_prunes) and _due(store, NATIVE_PRUNE_STAMP, 86400.0)
+            )
+            native_res = run_native_prunes(policy, dry_run=dry_run) if run_native_now else []
+            eff_free = free_bytes if free_bytes is not None else health_before.df_free_bytes
+            if apply and free_bytes is None and policy.emergency_native_prunes and floor_bytes is not None:
+                try:
+                    live_free = _phase_free()
+                    if live_free is not None:
+                        eff_free = live_free
+                except OSError:
+                    pass
+            if (
+                policy.emergency_native_prunes
+                and floor_bytes is not None
+                and eff_free < floor_bytes
+                and is_urgent(policy, eff_free, floor_bytes)
+            ):
+                try:
+                    emergency_native_res = run_emergency_native_prunes(policy, dry_run=dry_run, timeout_s=_rem(120.0))
+                    step_errors += [
+                        f"emergency-native:{' '.join(n['cmd'])[:60]}:{n.get('error') or n.get('rc')}"
+                        for n in emergency_native_res
+                        if n.get("status") in ("error", "failed")
+                    ]
+                except Exception as exc:
+                    step_errors.append(f"emergency-native:{exc}")
 
     finish("native")
     cutoff_ns = int((time.time() - min_idle_hours * 3600.0) * 1e9)
@@ -1641,46 +2130,60 @@ def run_autopilot(
         if entry is not None:
             hib_skipped.append(entry)
 
-    with _phase_lock(lock_file, apply):
-        wts = discover_worktrees(policy.worktree_roots)
-        for wt in wts:
-            if len(hibernated) >= max_lanes_per_run:
-                _hib_skip("lane-cap")
-                break
-            if policy.classify(wt)[0] == "L0":
-                _hib_skip("L0")
-                continue
-            if not _has_allowlisted_build_dir(wt, policy.hibernation_dirs, max_depth=4):
-                _hib_skip("no-build-dir")
-                continue
-            newest_ns, source = _worktree_newest_activity(wt, policy, cutoff_ns)
-            if newest_ns is None:
-                _hib_skip("not-git")
-                continue
-            if newest_ns > cutoff_ns:
-                _hib_skip(f"active:{source}", {"path": wt, "reason": "recent-activity", "activity_source": source})
-                continue
-            # The mutator already inventories candidates before fencing and checks them again under the fence.
-            # Apply the minimum inside those two passes instead of adding a third full preview.
-            try:
-                res = hibernate_worktree(wt, policy, store, tenant=_infer_tenant_label(wt),
-                                         dry_run=dry_run, min_bytes=min_hib_bytes)
-            except (SafetyRefusal, LeaseError, OSError) as exc:
-                _hib_skip("refused", {"path": wt, "reason": str(exc), "activity_source": source})
-                continue
-            if not res["shed_dirs"]:
-                _hib_skip("below-minimum" if res.get("below_minimum") else "nothing-to-shed")
-                continue
-            lane = {"path": wt, "reclaimed_bytes": res["reclaimed_bytes"], "dir_count": len(res["shed_dirs"]),
-                    "activity_source": source}
-            if apply:
-                lane["receipt_id"] = res["receipt_id"]
-            hibernated.append(lane)
-            hib_bytes_total += res["reclaimed_bytes"]
+    wts: list[str] = []
+    if _budget_left():
+        with _phase_lock(lock_file, apply):
+            wts = discover_worktrees(policy.worktree_roots)
+            hib_live: set[str] | None = None
+            hib_live_ts = 0.0
+            hib_services: set[str] | None = None
+            for wt in wts:
+                if not _budget_left():
+                    _hib_skip("budget-exceeded")
+                    break
+                if len(hibernated) >= max_lanes_per_run:
+                    _hib_skip("lane-cap")
+                    break
+                if policy.classify(wt)[0] == "L0":
+                    _hib_skip("L0")
+                    continue
+                if not _has_allowlisted_build_dir(wt, policy.hibernation_dirs, max_depth=4):
+                    _hib_skip("no-build-dir")
+                    continue
+                newest_ns, source = _worktree_newest_activity(wt, policy, cutoff_ns)
+                if newest_ns is None:
+                    _hib_skip("not-git")
+                    continue
+                if newest_ns > cutoff_ns:
+                    _hib_skip(f"active:{source}", {"path": wt, "reason": "recent-activity", "activity_source": source})
+                    continue
+                if hib_live is None or (apply and (time.monotonic() - hib_live_ts) >= 5.0):
+                    hib_live, _, _ = _fetch_live_proc_paths(include_browsers=False)
+                    hib_live_ts = time.monotonic()
+                if hib_services is None:
+                    hib_services = discover_service_referenced_paths()
+                # The mutator already inventories candidates before fencing and checks them again under the fence.
+                # Apply the minimum inside those two passes instead of adding a third full preview.
+                try:
+                    res = hibernate_worktree(wt, policy, store, tenant=_infer_tenant_label(wt),
+                                             dry_run=dry_run, min_bytes=min_hib_bytes,
+                                             live_paths=hib_live, service_refs=hib_services)
+                except (SafetyRefusal, LeaseError, OSError) as exc:
+                    _hib_skip("refused", {"path": wt, "reason": str(exc), "activity_source": source})
+                    continue
+                if not res["shed_dirs"]:
+                    _hib_skip("below-minimum" if res.get("below_minimum") else "nothing-to-shed")
+                    continue
+                lane = {"path": wt, "reclaimed_bytes": res["reclaimed_bytes"], "dir_count": len(res["shed_dirs"]),
+                        "activity_source": source}
+                if apply:
+                    lane["receipt_id"] = res["receipt_id"]
+                hibernated.append(lane)
+                hib_bytes_total += res["reclaimed_bytes"]
 
     finish("worktrees")
     l2q_res: dict[str, Any] = {"enabled": False, "quarantined": [], "skipped": [], "reasons": {}}
-    if policy.l2_quarantine_idle_days > 0:
+    if policy.l2_quarantine_idle_days > 0 and _budget_left():
         with _phase_lock(lock_file, apply):
             try:
                 l2q_res = _l2_quarantine_stage(policy, store, wts, apply, max_l2_quarantine_per_run)
@@ -1726,8 +2229,9 @@ def run_autopilot(
     audit_error: str | None = None
     try:
         # The audit frees nothing and has taken ten minutes: the daily cycle does it, an emergency one does not.
-        audit = audit if escalated else optimize_audit(policy)
-        if file_issues and not escalated:
+        if not escalated and not skip_audit and _budget_left():
+            audit = optimize_audit(policy, budget_s=_rem(20.0))
+        if file_issues and not escalated and not skip_audit:
             active_fps: set[str] = set()
             for f in audit["findings"]:
                 if f["severity"] in ("CRITICAL", "WARN"):
@@ -1756,7 +2260,7 @@ def run_autopilot(
     dd_bytes = dd_res["deduped_bytes"] if apply else dd_res["candidate_bytes"]
     total_reclaimed = (
         sum(p.get("logical_bytes", 0) for p in purged_ops)
-        + l1_res["reclaimed_bytes"] + vc_res["reclaimed_bytes"]
+        + l1_res["reclaimed_bytes"] + vc_res["reclaimed_bytes"] + plugin_res["reclaimed_bytes"]
         + eph_res["reclaimed_bytes"] + hib_bytes_total + git_res["reclaimed_bytes"]
         + merged["freed_bytes"] + thinned["freed_bytes"] + squeezed["freed_bytes"]
         + int(scr_res.get("reclaimed_bytes", 0)) + int(tmp_res.get("reaped_bytes", 0))
@@ -1803,6 +2307,8 @@ def run_autopilot(
         "versioned_cache_kept_count": vc_res["kept_count"],
         "versioned_cache_reclaimed_bytes": vc_res["reclaimed_bytes"],
         "versioned_cache_skipped_reasons": vc_res["skipped_reasons"],
+        "orphan_plugin_removed_count": plugin_res["removed_count"],
+        "orphan_plugin_reclaimed_bytes": plugin_res["reclaimed_bytes"],
         "l1_sessions_reaped_count": eph_res["pruned_count"],
         "l1_sessions_reclaimed_bytes": eph_res["reclaimed_bytes"],
         "l1_sessions_held_count": eph_res["held_count"],
@@ -1844,6 +2350,7 @@ def run_autopilot(
         "summary": summary,
         "l1": l1_res,
         "versioned_caches": vc_res,
+        "orphan_plugins": plugin_res,
         "l1_sessions": eph_res,
         "git_garbage": git_res,
         "git_packs": merged,
@@ -1982,9 +2489,10 @@ def guard_file_watcher(policy: Policy, store: LeaseStore, apply: bool, issues_pa
     return {**out, "action": "restarted"}
 
 
-def sweep_finished(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None) -> dict[str, Any]:
+def sweep_finished(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None,
+                   budget_s: float = 300.0) -> dict[str, Any]:
     """`finished.sweep`, and an issue when it could not even look: a clean-up that stopped working must not be silent."""
-    out = finished.sweep(policy, store, apply)
+    out = finished.sweep(policy, store, apply, budget_s=budget_s)
     if out.get("error"):
         out["issue"] = open_or_bump_issue(
             title="Finished working copies are not being removed", severity="HIGH", category="capacity",

@@ -38,8 +38,19 @@ LOW_WAIT = 15 * 60.0  # when the disk is nearly full. A file that changes while 
 LARGEST = 4 * 1024**3 - 1  # macOS compresses no larger file, and finding that out took minutes and gigabytes of memory
 TEMPORARY = "/private/tmp"  # looked at only when the disk is nearly full
 COMPRESSED = 0x20  # UF_COMPRESSED
+_UF_IMMUTABLE = 0x2
+_UF_APPEND = 0x4
+_UF_DATAVAULT = 0x80
+_SF_IMMUTABLE = 0x20000
+_SF_APPEND = 0x40000
+_SF_RESTRICTED = 0x80000
+# Skip already-compressed, immutable, append-only, datavault, or SIP-restricted files;
+# benign metadata bits like UF_TRACKED (0x40), UF_NODUMP (0x01), or UF_HIDDEN (0x8000) must not block compression.
+_SKIP_FLAGS = COMPRESSED | _UF_IMMUTABLE | _UF_APPEND | _UF_DATAVAULT | _SF_IMMUTABLE | _SF_APPEND | _SF_RESTRICTED
 BOOK = "compressed-folders.json"  # folder -> when its last complete look began
 ORDER_BOOK = "compressed-folders-order.json"  # folder -> when a stopped look was last attempted (keeps BOOK honest)
+BUSY_BOOK = "compressed-busy-retry.json"  # folder -> paths skipped only because open; retried once closed
+BUSY_CAP_PER_FOLDER = 4096
 FILEFRAG_BATCH = 64
 _DOT_SACRED = frozenset(name for name in DEFAULT_SACRED_BASENAMES if name.startswith("."))
 _FILEFRAG_HEADER_RE = re.compile(r"^File size of (.+) is \d+ \(\d+ blocks? of \d+ bytes\)$")
@@ -90,10 +101,37 @@ def _in_full(path: str, s: os.stat_result, since: float, until: float, uid: int 
     if uid is None:
         uid = os.getuid()
     return (stat.S_ISREG(s.st_mode) and SMALLEST <= s.st_size <= LARGEST and s.st_nlink == 1
-            and not getattr(s, "st_flags", 0) and s.st_uid == uid
+            and not (getattr(s, "st_flags", 0) & _SKIP_FLAGS) and s.st_uid == uid
             and not s.st_mode & (stat.S_ISUID | stat.S_ISGID)
             and since <= s.st_ctime < until and s.st_blocks * 512 >= SMALLEST
             and own_bytes(path) >= max(SMALLEST, 0.9 * s.st_blocks * 512))
+
+
+def _load_busy_retry(path: str) -> dict[str, list[str]]:
+    with contextlib.suppress(OSError, ValueError), open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+        if isinstance(raw, dict):
+            out: dict[str, list[str]] = {}
+            for folder, items in raw.items():
+                if isinstance(folder, str) and isinstance(items, list):
+                    clean = [p for p in items if isinstance(p, str) and p][:BUSY_CAP_PER_FOLDER]
+                    if clean:
+                        out[folder] = clean
+            return out
+    return {}
+
+
+def _save_busy_retry(state: str, data: dict[str, list[str]], keep: tuple[str, ...], stage: str | None = None) -> None:
+    filtered = {k: list(dict.fromkeys(v))[:BUSY_CAP_PER_FOLDER] for k, v in data.items() if k in keep and v}
+    target = os.path.join(state, BUSY_BOOK)
+    if not filtered:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(target)
+        return
+    new = os.path.join(stage or state, BUSY_BOOK if stage else BUSY_BOOK + ".new")
+    with open(new, "w", encoding="utf-8") as fh:
+        json.dump(filtered, fh)
+    os.replace(new, target)
 
 
 def _load_json_times(path: str) -> dict[str, float]:
@@ -353,15 +391,19 @@ def _rewrite_in_place(policy: Policy, store: LeaseStore, dry_run: bool, budget_s
 
 
 def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float, out: dict[str, Any],
-                   book: dict[str, float] | None = None, order: dict[str, float] | None = None) -> dict[str, Any]:
+                   book: dict[str, float] | None = None, order: dict[str, float] | None = None,
+                   busy_retry: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Every folder's quiet files, largest first. Half the time goes to looking at most. The book of complete looks stays."""
     began, now, uid = time.monotonic(), time.time(), os.getuid()
     scan_end = began + (end - began) / 2
     book = book or {}
     order = order or {}
+    busy_retry = {k: list(v) for k, v in (busy_retry or {}).items()}
+    state = os.path.dirname(store.db_path)
     ordered = list(dict.fromkeys((TEMPORARY, *_ordered_folders(policy.compress_folders, book, order))))
     rows: dict[str, dict[str, Any]] = {}
     found: list[tuple[int, str, str]] = []
+    seen_paths: set[str] = set()
     walk_failed = False
 
     def on_error(_error: OSError) -> None:
@@ -377,6 +419,18 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
             row["skipped"] = "missing, a link, or protected"
             continue
         is_l0_dir = _make_l0_dir_check(policy, folder)
+        # Re-queue any files skipped solely because they were open on a previous pass (even if older than book[folder]).
+        prefix = folder.rstrip(os.sep) + os.sep
+        for prev_path in busy_retry.get(folder, ()):
+            if not prev_path.startswith(prefix) or prev_path in seen_paths:
+                continue
+            with contextlib.suppress(OSError):
+                if policy.classify(prev_path)[0] == "L0":
+                    continue
+                s = os.lstat(prev_path)
+                if _in_full(prev_path, s, 0.0, now - quiet(prev_path, low=True), uid=uid):
+                    found.append((s.st_blocks * 512, prev_path, folder))
+                    seen_paths.add(prev_path)
         last = book.get(folder, 0.0)
         checked = 0
         stopped = False
@@ -387,11 +441,14 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
                     stopped = True
                     break
                 checked += 1
+                if path in seen_paths:
+                    continue
                 with contextlib.suppress(OSError):
                     s = os.lstat(path)
                     since = max(0.0, last - max(0.0, quiet(path, low=False))) if last else 0.0
                     if _in_full(path, s, since, now - quiet(path, low=True), uid=uid):
                         found.append((s.st_blocks * 512, path, folder))
+                        seen_paths.add(path)
             if stopped or time.monotonic() > folder_scan_end:
                 stopped = True
                 break
@@ -400,14 +457,17 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
     found.sort(reverse=True)
     out["folders"] = list(rows.values())
     busy = in_use()
+    still_busy: dict[str, list[str]] = {}
     # A file takes the group of the folder it is made in, and the temporary folder has another one than ours.
-    with tempfile.TemporaryDirectory(prefix="compress-", dir=os.path.dirname(store.db_path)) as ours, \
+    with tempfile.TemporaryDirectory(prefix="compress-", dir=state) as ours, \
             tempfile.TemporaryDirectory(prefix="siso-disk-compress-", dir=TEMPORARY) as theirs:
         for size, path, folder in found:
             if time.monotonic() > end:
                 rows[folder].setdefault("stopped", "out of time; the next round goes on")
                 break
             if path in busy:
+                if folder in policy.compress_folders:
+                    still_busy.setdefault(folder, []).append(path)
                 continue
             try:
                 s = os.lstat(path)
@@ -420,6 +480,17 @@ def _largest_first(policy: Policy, store: LeaseStore, dry_run: bool, end: float,
                 rows[folder]["files"] += 1
                 rows[folder]["bytes"] += size
                 rows[folder]["freed_bytes"] += saved
+        if not dry_run:
+            for folder in policy.compress_folders:
+                if folder in rows and "skipped" not in rows[folder] and "stopped" not in rows[folder]:
+                    if still_busy.get(folder):
+                        busy_retry[folder] = still_busy[folder][:BUSY_CAP_PER_FOLDER]
+                    else:
+                        busy_retry.pop(folder, None)
+                elif still_busy.get(folder):
+                    merged = list(dict.fromkeys(still_busy[folder] + busy_retry.get(folder, [])))
+                    busy_retry[folder] = merged[:BUSY_CAP_PER_FOLDER]
+            _save_busy_retry(state, busy_retry, policy.compress_folders, stage=ours)
     for folder, row in rows.items():
         if row["files"] and not dry_run:
             store.record_receipt(tenant="local", action="COMPRESS_FOLDER", level="L1", path=folder, dest_kind="same-place",
@@ -446,8 +517,9 @@ def compress_folders(policy: Policy, store: LeaseStore, dry_run: bool = True, bu
     end, state, uid = time.monotonic() + budget_s, os.path.dirname(store.db_path), os.getuid()
     book = _load_json_times(os.path.join(state, BOOK))
     order = _load_json_times(os.path.join(state, ORDER_BOOK))
+    busy_retry = _load_busy_retry(os.path.join(state, BUSY_BOOK))
     if low:
-        return _largest_first(policy, store, dry_run, end, out, book=book, order=order)
+        return _largest_first(policy, store, dry_run, end, out, book=book, order=order, busy_retry=busy_retry)
     ordered = _ordered_folders(policy.compress_folders, book, order)
     stopped_folders: list[str] = []
     busy = in_use()  # a program may write to a file it has open, and would then write to the old one
@@ -465,30 +537,66 @@ def compress_folders(policy: Policy, store: LeaseStore, dry_run: bool = True, bu
             began, last = time.time(), book.get(folder, 0.0)
             stopped = False
             checked = 0
+            candidates: list[tuple[int, str, os.stat_result]] = []
+            seen_here: set[str] = set()
+            still_busy_here: list[str] = []
+            prefix = folder.rstrip(os.sep) + os.sep
+            # Always retry files that were open on an earlier pass (so closed transcripts never fall behind BOOK).
+            for prev_path in busy_retry.get(folder, ()):
+                if not prev_path.startswith(prefix) or prev_path in seen_here:
+                    continue
+                try:
+                    if policy.classify(prev_path)[0] == "L0":
+                        continue
+                    s = os.lstat(prev_path)
+                except OSError:
+                    continue
+                q = quiet(prev_path)
+                if not _in_full(prev_path, s, 0.0, began - q, uid=uid):
+                    continue
+                seen_here.add(prev_path)
+                if prev_path in busy:
+                    still_busy_here.append(prev_path)
+                else:
+                    candidates.append((s.st_blocks * 512, prev_path, s))
+
+            rem_scan = max(0.0, folder_end - time.monotonic())
+            scan_end = time.monotonic() + min(rem_scan * 0.5, 10.0) if rem_scan > 0 else folder_end
             for top, folders, files in os.walk(folder):
                 folders[:] = [d for d in folders if d != ".git" and not d.endswith(".app")  # macOS guards its apps
                               and not is_l0_dir(top, d)]
                 for path in (os.path.join(top, name) for name in files):
-                    if checked and (checked & 255) == 0 and time.monotonic() > folder_end:
+                    if checked and (checked & 255) == 0 and time.monotonic() > scan_end:
                         stopped = True
                         break
                     checked += 1
+                    if path in seen_here:
+                        continue
                     try:
                         s = os.lstat(path)
                     except OSError:
                         continue
                     q = quiet(path)
-                    if path in busy or not _in_full(path, s, last - q, began - q, uid=uid):
+                    if not _in_full(path, s, last - q, began - q, uid=uid):
                         continue
-                    saved = 0 if dry_run else _store(path, s, os.path.join(stage, "copy"))
-                    if dry_run or saved:
-                        row["files"] += 1
-                        row["bytes"] += s.st_blocks * 512
-                        row["freed_bytes"] += saved
-                    if time.monotonic() > folder_end:
-                        stopped = True
-                        break
-                if stopped or time.monotonic() > folder_end:
+                    seen_here.add(path)
+                    if path in busy:
+                        still_busy_here.append(path)
+                        continue
+                    candidates.append((s.st_blocks * 512, path, s))
+                if stopped or (checked >= 256 and time.monotonic() > scan_end):
+                    stopped = True
+                    break
+
+            # Compress largest eligible files first so huge closed transcripts never wait behind tiny files.
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for size, path, s in candidates:
+                saved = 0 if dry_run else _store(path, s, os.path.join(stage, "copy"))
+                if dry_run or saved:
+                    row["files"] += 1
+                    row["bytes"] += size
+                    row["freed_bytes"] += saved
+                if time.monotonic() > folder_end:
                     stopped = True
                     break
             if stopped:
@@ -499,6 +607,13 @@ def compress_folders(policy: Policy, store: LeaseStore, dry_run: bool = True, bu
             if not stopped:
                 book[folder] = began
                 order.pop(folder, None)
+                if still_busy_here:
+                    busy_retry[folder] = still_busy_here[:BUSY_CAP_PER_FOLDER]
+                else:
+                    busy_retry.pop(folder, None)
+            elif still_busy_here:
+                merged = list(dict.fromkeys(still_busy_here + busy_retry.get(folder, [])))
+                busy_retry[folder] = merged[:BUSY_CAP_PER_FOLDER]
             if row["files"]:
                 store.record_receipt(tenant="local", action="COMPRESS_FOLDER", level="L1", path=folder, dest_kind="same-place",
                                      dest_ref=folder, proofs=[{"check": "same-bytes-mode-times", **row}])
@@ -506,5 +621,6 @@ def compress_folders(policy: Policy, store: LeaseStore, dry_run: bool = True, bu
             _record_stopped_order(order, stopped_folders, book)
             _save_json_times(state, BOOK, book, policy.compress_folders, stage=stage)
             _save_json_times(state, ORDER_BOOK, order, policy.compress_folders, stage=stage)
+            _save_busy_retry(state, busy_retry, policy.compress_folders, stage=stage)
     out["freed_bytes"] = sum(r["freed_bytes"] for r in out["folders"])
     return out

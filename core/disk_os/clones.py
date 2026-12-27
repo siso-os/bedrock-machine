@@ -156,6 +156,29 @@ def unique_usage(
     mapped_files = 0
     unmappable_files = 0
     used_bulk = False
+    external_symlinks: list[dict[str, Any]] = []
+    seen_ext_links: set[str] = set()
+
+    def _record_external_symlink(link_path: str, root_dev: int) -> None:
+        if link_path in seen_ext_links:
+            return
+        seen_ext_links.add(link_path)
+        try:
+            target = os.path.realpath(link_path)
+            tst = os.stat(link_path)
+        except OSError:
+            return
+        if tst.st_dev == root_dev:
+            return
+        t_alloc = _alloc(tst) if stat_mod.S_ISREG(tst.st_mode) else 0
+        external_symlinks.append({
+            "path": link_path,
+            "target": target,
+            "same_device": False,
+            "local_bytes": 0,
+            "target_allocated_bytes": t_alloc,
+            "target_dev": tst.st_dev,
+        })
 
     def _record_key(key: tuple[int, int, int | tuple[int, int]], size: int, ridx: int) -> None:
         slot = keys.get(key)
@@ -216,11 +239,14 @@ def unique_usage(
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                if stat_mod.S_ISLNK(st.st_mode):
+                    _record_external_symlink(entry.path, root_dev)
+                    continue
                 if stat_mod.S_ISDIR(st.st_mode):
                     if st.st_dev == root_dev:
                         stack.append((entry.path, cur_depth + 1))
                     continue
-                if not stat_mod.S_ISREG(st.st_mode):
+                if not stat_mod.S_ISREG(st.st_mode) or st.st_dev != root_dev:
                     continue
                 size = _alloc(st)
                 if size <= 0:
@@ -347,6 +373,10 @@ def unique_usage(
                             start = at + 24 + name_at
                             name = os.fsdecode(bytes(view[start:start + name_len - 1]))
                             stack.append((os.path.join(cur, name), cur_depth + 1))
+                        elif kind == 5:  # Darwin VLNK (symlink)
+                            start = at + 24 + name_at
+                            name = os.fsdecode(bytes(view[start:start + name_len - 1]))
+                            _record_external_symlink(os.path.join(cur, name), root_dev)
                         at += length
                     if truncated:
                         break
@@ -391,6 +421,7 @@ def unique_usage(
         if _SYSTEM == "Darwin"
         else ("FIEMAP" if _SYSTEM == "Linux" else "none")
     )
+    external_symlinks.sort(key=lambda r: r["target_allocated_bytes"], reverse=True)
     return {
         "mapper": mapper,
         "roots": [os.path.realpath(os.path.expanduser(r)) for r in roots],
@@ -403,5 +434,7 @@ def unique_usage(
         "total_physical_bytes": total_physical,
         "cross_shared_bytes": cross_total,
         "clone_saved_bytes": max(0, total_logical - total_physical),
+        "external_symlinks": external_symlinks[:50],
+        "external_symlink_target_bytes": sum(r["target_allocated_bytes"] for r in external_symlinks),
         "regions": regions,
     }

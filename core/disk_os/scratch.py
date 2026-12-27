@@ -37,7 +37,12 @@ from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.mutator import SCRATCH_QUARANTINE_HOLD_S, SafetyRefusal, quarantine_worktree
 from disk_os.policy import Policy
-from disk_os.scanner import discover_live_proc_paths, discover_service_referenced_paths
+from disk_os.scanner import (
+    _is_db_file,
+    clean_tracked_db_relpaths,
+    discover_live_proc_paths,
+    discover_service_referenced_paths,
+)
 
 RESERVED_PREFIX = ".siso-"
 LOCKFILES = {
@@ -223,6 +228,7 @@ def inspect_entry(path: str, root_dev: int, cutoff: float) -> dict[str, Any]:
     total = 0
     repos: list[str] = []
     loose: list[str] = []
+    pending_dbs: list[tuple[str, str]] = []
     failed = False
 
     def _on_err(_err: OSError) -> None:
@@ -259,7 +265,10 @@ def inspect_entry(path: str, root_dev: int, cutoff: float) -> dict[str, Any]:
             except OSError:
                 return _hold("unreadable-file")
             if not in_bulk and _is_secret(fp, fst):
-                return _hold(f"sensitive-file:{fn}")
+                if _is_db_file(fn) and under_repo:
+                    pending_dbs.append((fp, fn))
+                else:
+                    return _hold(f"sensitive-file:{fn}")
             total += fst.st_size
             if in_bulk:
                 continue
@@ -269,6 +278,18 @@ def inspect_entry(path: str, root_dev: int, cutoff: float) -> dict[str, Any]:
                 loose.append(fp)
     if failed:
         return _hold("unreadable-dir-fail-closed")
+    if pending_dbs:
+        repo_db_cache: dict[str, frozenset[str]] = {}
+        for fp, fn in pending_dbs:
+            owner = max((r for r in repos if fp.startswith(r + os.sep)), key=len, default=None)
+            if owner is None:
+                return _hold(f"sensitive-file:{fn}")
+            dbs = repo_db_cache.get(owner)
+            if dbs is None:
+                dbs = clean_tracked_db_relpaths(owner)
+                repo_db_cache[owner] = dbs
+            if os.path.relpath(fp, owner).replace(os.sep, "/") not in dbs:
+                return _hold(f"sensitive-file:{fn}")
     return {"hold": None, "bytes": total, "repos": repos, "loose": loose}
 
 
@@ -623,16 +644,20 @@ def sweep_scratch(
     file_issues: bool = True,
     issues_path: str | None = None,
     machine: str | None = None,
+    budget_s: float | None = None,
+    live_paths: set[str] | None = None,
+    service_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """One INV-24 pass over every scratch root. Dry-run proves and plans; apply writes packs and quarantines."""
     from disk_os.tracker import open_or_bump_issue  # local: tracker is optional for library callers
 
     now = time.time() if now is None else now
+    deadline = (time.monotonic() + max(0.0, budget_s)) if budget_s is not None else None
     cutoff = now - policy.scratch_idle_days * 86400.0
     cap = int(policy.rescue_max_mib) * 1024 * 1024
     my_uid = os.getuid()
-    live = discover_live_proc_paths()
-    service_refs = discover_service_referenced_paths()
+    live = discover_live_proc_paths() if live_paths is None else live_paths
+    svc_refs = discover_service_referenced_paths() if service_refs is None else service_refs
     ls_cache: dict[str, set[str] | None] = {}
     reaped: list[dict[str, Any]] = []
     rescued: list[dict[str, Any]] = []
@@ -641,10 +666,16 @@ def sweep_scratch(
     active = 0
     unbacked: dict[str, int] = {}
     date = time.strftime("%Y-%m-%d", time.localtime(now))
+    stopped = False
+    last_examined: str | None = None
 
     batch = _next_batch(discover_scratch_entries(policy, store=store, live=live), policy, store, max_entries)
     for item in batch:
+        if deadline is not None and time.monotonic() > deadline:
+            stopped = True
+            break
         real, root = item["path"], item["root"]
+        last_examined = real
         house = house_for_path(root)
         tenant = house_label(house)
         level, why = policy.classify(real)
@@ -662,7 +693,7 @@ def sweep_scratch(
         if st.st_dev != root_st.st_dev:
             held.append({"path": real, "reason": "mountpoint-or-xdev"})
             continue
-        if any(sp == real or sp.startswith(real + os.sep) for sp in service_refs):
+        if any(sp == real or sp.startswith(real + os.sep) for sp in svc_refs):
             held.append({"path": real, "reason": "service-referenced"})
             continue
         if not os.path.isdir(real) or os.path.islink(real):
@@ -783,9 +814,9 @@ def sweep_scratch(
         rescued.append(entry_out)
         reaped.append({"path": real, "outcome": "rescued-then-quarantined", "bytes": insp["bytes"], "op_id": q["op_id"]})
 
-    if apply and batch:
+    if apply and last_examined:
         with open(f"{_cursor_path(store)}.tmp", "w", encoding="utf-8") as fh:
-            fh.write(batch[-1]["path"])
+            fh.write(last_examined)
         os.replace(f"{_cursor_path(store)}.tmp", _cursor_path(store))
     issues: list[str] = []
     if file_issues and apply:
@@ -813,6 +844,7 @@ def sweep_scratch(
         "reaped": reaped[:50],
         "rescued": rescued[:50],
         "held": held[:50],
+        "stopped": stopped,
     }
 
 
