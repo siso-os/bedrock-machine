@@ -817,9 +817,31 @@ def inspect_worktree(
     )
 
 
+def _expand_worktree_roots(roots: tuple[str, ...]) -> list[str]:
+    """Expand literal directories and glob patterns (e.g. `~/Projects/*/.worktrees`) into concrete directories."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in roots:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        expanded = os.path.expanduser(raw.strip())
+        if any(ch in expanded for ch in "*?["):
+            cands = sorted(glob.glob(expanded))
+        else:
+            cands = [expanded]
+        for cand in cands:
+            if not os.path.isdir(cand) or os.path.islink(cand):
+                continue
+            key = os.path.realpath(cand)
+            if key not in seen:
+                seen.add(key)
+                out.append(os.path.normpath(cand))
+    return out
+
+
 def discover_worktrees(roots: tuple[str, ...]) -> list[str]:
     found: list[str] = []
-    existing = [r for r in roots if os.path.isdir(r)]
+    existing = _expand_worktree_roots(roots)
     if not existing:
         return []
 

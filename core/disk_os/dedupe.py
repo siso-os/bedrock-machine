@@ -19,6 +19,7 @@ import ctypes
 import ctypes.util
 import errno
 import fcntl
+import fnmatch
 import glob
 import os
 import platform
@@ -243,8 +244,16 @@ def _expand_members(patterns: list[str]) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def _dir_matches(name: str, exact: set[str], globs: tuple[str, ...]) -> bool:
+    if name in exact:
+        return True
+    return any(fnmatch.fnmatchcase(name, pat) for pat in globs)
+
+
 def _find_dep_dirs(member: str, names: set[str], max_depth: int = 4) -> list[str]:
-    """Relative paths of dependency dirs inside a member (not descending into them, .git or nested repos)."""
+    """Relative paths of dependency/runtime dirs inside a member (supports literal names and fnmatch globs)."""
+    exact = {n for n in names if not any(ch in n for ch in "*?[")}
+    globs = tuple(sorted(n for n in names if any(ch in n for ch in "*?[")))
     found: list[str] = []
     stack = [(member, 0)]
     while stack:
@@ -254,7 +263,7 @@ def _find_dep_dirs(member: str, names: set[str], max_depth: int = 4) -> list[str
                 for e in it:
                     if not e.is_dir(follow_symlinks=False) or e.name == ".git":
                         continue
-                    if e.name in names:
+                    if _dir_matches(e.name, exact, globs):
                         found.append(os.path.relpath(e.path, member))
                     elif depth < max_depth and not os.path.exists(os.path.join(e.path, ".git")):
                         stack.append((e.path, depth + 1))

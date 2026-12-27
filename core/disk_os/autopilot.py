@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import fnmatch
 import glob
 import json
 import os
@@ -952,6 +953,13 @@ def prune_versioned_caches(
         allow_files = rule.get("allow_files", False)
         min_age_hours = float(rule.get("min_age_hours", 0.0) or 0.0)
         raw_pin_dirs = rule.get("pin_symlink_dirs")
+        match_glob = rule.get("match_glob")
+        raw_pin_names = rule.get("pin_names")
+        pin_names = (
+            [str(x) for x in raw_pin_names if isinstance(x, str) and x.strip()]
+            if isinstance(raw_pin_names, list)
+            else []
+        )
         if (
             not isinstance(raw_root, str)
             or not raw_root.strip()
@@ -997,6 +1005,11 @@ def prune_versioned_caches(
                 break
             cand = entry.path
             real_cand = os.path.join(real_root, entry.name)
+            if isinstance(match_glob, str) and match_glob and not fnmatch.fnmatchcase(entry.name, match_glob):
+                continue
+            if pin_names and any(fnmatch.fnmatchcase(entry.name, pat) for pat in pin_names):
+                _skip(cand, "name-pinned")
+                continue
             try:
                 est = entry.stat(follow_symlinks=False)
             except OSError:
@@ -1749,6 +1762,47 @@ def optimize_audit(policy: Policy, usage_folder: str | None = None, budget_s: fl
             closes = (*closes, "ram:")
         except (OSError, ValueError, KeyError, TypeError):
             pass
+
+    # Detect large local-SSD VM disk images on tight volumes (<100 GiB free) that are not offloaded via symlink.
+    if health.df_free_bytes < 100 * 1024**3:
+        home_dir = os.path.expanduser("~")
+        lima_root = os.path.join(home_dir, ".lima")
+        if os.path.isdir(lima_root) and not os.path.islink(lima_root):
+            try:
+                home_dev = os.stat(home_dir).st_dev
+                local_vm_disks: list[tuple[str, int]] = []
+                with os.scandir(lima_root) as it:
+                    for vm_entry in it:
+                        if not vm_entry.is_dir(follow_symlinks=False) or vm_entry.name.startswith("_"):
+                            continue
+                        for dname in ("disk", "diffdisk"):
+                            dp = os.path.join(vm_entry.path, dname)
+                            if not os.path.exists(dp):
+                                continue
+                            try:
+                                dst = os.stat(dp)
+                            except OSError:
+                                continue
+                            if dst.st_dev != home_dev:
+                                continue
+                            alloc_b = int(getattr(dst, "st_blocks", 0)) * 512
+                            if alloc_b >= 2 * 1024**3:
+                                local_vm_disks.append((f"{vm_entry.name}/{dname}", alloc_b))
+                if local_vm_disks:
+                    tot_vm = sum(b for _, b in local_vm_disks)
+                    findings.append(
+                        {
+                            "fingerprint": "vm:local-ssd-vm-disks",
+                            "severity": "WARN" if health.df_free_bytes < 50 * 1024**3 else "INFO",
+                            "category": "vm-storage",
+                            "title": f"{len(local_vm_disks)} local-SSD VM disk(s) hold {tot_vm / (1024**3):.1f} GiB on a tight volume",
+                            "detail": ", ".join(f"{n} ({b / (1024**3):.1f} GiB)" for n, b in sorted(local_vm_disks, key=lambda x: -x[1])[:5]),
+                            "recommended_fix": "Symlink cold or test VM disk images onto an external volume and set SISO_VM_DISK_FLOOR_GIB in siso-vm-admit.",
+                            "estimated_reclaim_bytes": tot_vm,
+                        }
+                    )
+            except OSError:
+                pass
 
     findings.sort(key=lambda f: ({"CRITICAL": 0, "WARN": 1, "INFO": 2}.get(f["severity"], 3), -f["estimated_reclaim_bytes"]))
     return {
