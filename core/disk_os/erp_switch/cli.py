@@ -8,6 +8,7 @@ from ..pg_recovery.logical import canonical
 from ..release_receiver.engine import Receiver
 from ..release_receiver.errors import Refused
 from ..release_receiver.trust import strict_json
+from .contract import Admission
 from .supervisor import Supervisor
 
 
@@ -28,7 +29,14 @@ def command(pg, args):
                                                         "store_plan", "recovery", "files")}
         if not all(paths.values()) or not args.probe or not args.probe.is_absolute():
             raise Refused("switch_inputs_required")
-        return supervisor.apply(**paths, probe=trusted_probe, dry_run=args.dry_run)
+        inputs = (args.admission, args.admission_policy, args.admission_run)
+        admission = None
+        if any(value is not None for value in inputs):
+            if not all(inputs):
+                raise Refused("admission_inputs_required")
+            admission = Admission(*inputs)
+        return supervisor.apply(**paths, probe=trusted_probe, dry_run=args.dry_run,
+                                admission=admission, disk_policy=args.disk_policy)
     if args.dry_run:
         rec = supervisor._read()
         return {"action": "would_" + args.command, "phase": rec and rec["phase"]}
@@ -45,6 +53,10 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--profile")
     parser.add_argument("--writer-epoch", type=int)
+    parser.add_argument("--disk-policy", type=Path, help="Disk OS policy.json for apply")
+    parser.add_argument("--admission", type=Path, help="signed local admission envelope")
+    parser.add_argument("--admission-policy", type=Path, help="operator firewall rules")
+    parser.add_argument("--admission-run", help="independently supplied run ID")
     for name in ("keys", "manifest", "artifact", "descriptor", "source-plan", "store-plan", "recovery", "files",
                  "probe", "db-path", "library-dir"):
         parser.add_argument("--" + name, type=Path)

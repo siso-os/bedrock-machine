@@ -9,6 +9,36 @@ python3 -m disk_os.erp_switch.cli --help
 TZ=UTC python3 -m unittest tests/test_pg_recovery.py tests/test_erp_switch.py
 ```
 
+## Production box policy
+
+For a self-hosted Linux primary, generate an observe-only Disk OS policy. Set the variables to absolute directories.
+Use the primary's actual data directory from `SHOW data_directory`. Repeat `--pg-data` for additional clusters.
+Include the archive, the parent of all recovery sets, frozen checkpoint exports and the install root.
+
+```sh
+umask 077
+python3 -m disk_os.production_box --pg-data "$PGDATA" --protect "$ARCHIVE" \
+  --protect "$RECOVERY_ROOT" --protect "$FILES" --protect "$ROOT" > policy.preview.json
+bin/siso-disk heartbeat --no-record --policy policy.preview.json --json
+```
+
+Review the file and install it as the operator's private `policy.json` under `$XDG_CONFIG_HOME/siso-disk`
+(default `~/.config/siso-disk`). Keep the policy and state outside application control. To schedule just the hourly
+heartbeat on a fresh host, preview `bin/siso-disk install-agent --profile production-box --dry-run` and then
+omit `--dry-run`. Retire any earlier cleanup timers separately. The installer refuses to merge an existing
+cleanup policy into this profile.
+
+The default disk floor is 64 GiB. Pressure enters hold below that floor and emergency below 32 GiB.
+Size each data and archive volume separately for expected growth, backup copies, replay and WAL backlog.
+The policy adds the live `pg_wal` path to L0 so its symlink target is protected when the policy loads.
+Only extra protected paths are configurable. The profile disables catalog defaults, sweep roots, retention
+rules and native prunes. Sharing has no roots and `share.isolate_db` keeps its hint database in cache.
+Use separate cache and state directories outside the cluster.
+
+The switch requires L0 protection for the live data directory, WAL, recovery set, checkpoint export and
+receiver root. It still verifies the signed `RecoverySet.v1` digest and the live primary binding on every switch.
+Use the code-only supervisor below and provision the database triggers before serving writes.
+
 ## Capture a recovery set
 
 Use a trusted primary with fsync, full-page writes and continuous WAL archiving enabled. Use the same PostgreSQL build and architecture for replay. External tablespaces are unsupported. Create the dedicated probe table once with the SQL in [physical.py](../core/disk_os/pg_recovery/physical.py) (`PROBE_TABLE`). Configure the server's `archive_command` to publish complete WAL segments atomically in a private archive directory dedicated to this cluster. [wal_copy.py](../core/disk_os/pg_recovery/wal_copy.py) implements this protocol with `archive ARCHIVE_DIR %f %p`. The verifier never changes the source server configuration.
@@ -58,6 +88,30 @@ python3 -m disk_os.erp_switch.cli apply --socket "$SOCKET" --user "$OPERATOR" --
   --descriptor "$DESCRIPTOR" --source-plan "$SOURCE_PLAN" --store-plan "$STORE_PLAN" \
   --recovery "$NEW_SET" --files "$FILES" --probe "$TRUSTED_ADAPTER" --dry-run --json
 ```
+
+### Local admission
+
+For `production-box`, add all four options below to the apply command, including its dry run.
+
+```sh
+  --disk-policy "$DISK_POLICY" --admission "$SIGNED_EVIDENCE" \
+  --admission-run "$RUN_ID" --admission-policy "$OPERATOR_RULES"
+```
+
+`--disk-policy` selects Disk OS JSON. Without it the switch uses `SISO_DISK_POLICY` or the standard
+configuration location. Missing explicit files cause refusal. An installed production role requires its
+production policy. Other profiles can require proof with `"erp_switch": {"require_admission": true}`.
+Otherwise all three admission inputs are optional as a group. Supplying any one requires all three.
+
+Obtain [signed local evidence](LOCAL-ADMISSION.md) for the exact release archive. Supply a fresh run ID
+independently and use the receiver's host profile and trusted keys. `--admission-policy` names the operator's
+firewall rules. Keep these inputs outside the candidate. The receiver root holds drift and pause markers.
+Preflight rejects invalid evidence before consuming the sequence. Immediately before `OPEN_INTENT`, the
+supervisor verifies the evidence again against the installed archive, current rules, clock and holds.
+A late denial reverses the closed switch when safe. A persistent hold requires operator intervention.
+Keep the drift interlock running after activation.
+
+### Activation and recovery
 
 Remove `--dry-run` for activation. The absolute probe executable is an operator-owned adapter outside the release. It receives one JSON request on stdin with nonce, release ID, artifact digest, schema version, read-only mode and disabled jobs and effects. It must inspect the actual candidate with a read-only role or transaction, check one allowed and one denied route, and measure attempted writes, job leases and outbound effects independently. Return the observed request fields plus `allowed_status=200`, `denied_status=403`, and integer zeros for `writes`, `job_leases` and `outbound_effects` as JSON on stdout. The adapter is a trust boundary. The supervisor cannot sandbox external network activity or verify an adapter that fabricates counters.
 

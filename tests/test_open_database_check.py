@@ -4,6 +4,7 @@ lsof exits 1 when any file it was asked about is not open, also when it lists so
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -47,6 +48,43 @@ class OpenDatabase(unittest.TestCase):
 
 @LINUX
 class OpenDatabaseOnLinux(unittest.TestCase):
+    def setUp(self):
+        # Keep real descriptors, maps and process states. Other tests may be
+        # starting or stopping same-uid servers while this test runs.
+        self.pids = []
+        listdir = os.listdir
+        self.enterContext(mock.patch.object(os, "listdir", lambda path: self.pids if path == "/proc" else listdir(path)))
+
+    @contextlib.contextmanager
+    def live_holder(self, db):
+        program = """import sys
+with open('/proc/self/comm', 'w') as name:
+    name.write('postgres')
+with open(sys.argv[1]):
+    print(1, flush=True)
+    input()
+"""
+        with subprocess.Popen([sys.executable, "-c", program, db], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+            try:
+                self.assertEqual(holder.stdout.readline(), b"1\n")
+                self.pids.append(str(holder.pid))
+                yield holder.pid
+            finally:
+                holder.communicate(b"\n")
+
+    def test_unreadable_live_holder_refuses_even_if_named_postgres(self):
+        with tempfile.NamedTemporaryFile() as db, self.live_holder(db.name) as pid:
+            readlink = os.readlink
+
+            def denied(path):
+                if path.startswith(f"/proc/{pid}/fd/"):
+                    raise PermissionError
+                return readlink(path)
+
+            with mock.patch.object(os, "readlink", denied):
+                self.assertEqual(kernels._open_holders_for_sqlite(db.name, os.lstat(db.name)),
+                                 (False, [f"proc-fd-eacces:pid:{pid}:postgres"]))
+
     def test_a_process_that_ended_is_no_holder_and_hides_none(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = os.path.join(tmp, "app.sqlite")
@@ -54,6 +92,7 @@ class OpenDatabaseOnLinux(unittest.TestCase):
                 pass
             os.chmod(db, 0o600)
             ended = subprocess.Popen(["true"])
+            self.pids.append(str(ended.pid))
             os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)  # it ended, and stays until wait() below
             try:
                 self.assertTrue(kernels._has_ended(f"/proc/{ended.pid}"))
@@ -90,12 +129,9 @@ class OpenDatabaseOnLinux(unittest.TestCase):
                 with mock.patch.object(os, "listdir", readable_dir_unreadable_fd), \
                      mock.patch.object(os, "readlink", denied_readlink):
                     self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)), (True, []))
-                with subprocess.Popen([sys.executable, "-c", "import sys; f = open(sys.argv[1]); print(1, flush=True); input()", db],
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
-                    holder.stdout.readline()
+                with self.live_holder(db) as pid:
                     self.assertEqual(kernels._open_holders_for_sqlite(db, os.lstat(db)),
-                                     (False, [f"pid:{holder.pid}:fd:app.sqlite"]))
-                    holder.communicate(b"\n")
+                                     (False, [f"pid:{pid}:fd:app.sqlite"]))
             finally:
                 ended.wait()
 

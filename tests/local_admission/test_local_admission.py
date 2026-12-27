@@ -52,9 +52,24 @@ def profile(platform):
                 telemetry=[], update=[], crash_upload=[], network_required=False)
 
 
-def signed(record):
-    envelope = dict(key_id="sample", admission=copy.deepcopy(record))
-    envelope["signature"] = base64.b64encode(sign("sample", canonical_bytes(envelope))).decode()
+def admission_record(platform, artifact, policy, host_profile, now):
+    rules = render_platform_policy(platform)
+    policy.write_text(rules)
+    binding = dict(run="run-1", host_profile=host_profile, artifact_sha256=sha256_file(artifact),
+                   policy_digest=sha256_file(policy), issued_at=stamp(now - dt.timedelta(seconds=30)),
+                   expires_at=stamp(now + dt.timedelta(minutes=2)))
+    inner = dict(pid=21, enabled=True, alive=True, denials={p: [i, i+1] for i, p in enumerate(PROBES)})
+    outer = dict(pid=22, enabled=True, alive=True, independent=True, scope="non_loopback",
+                 packets=0, bytes=0, unexpected_attempts=0)
+    proof = dict(**binding, profile=profile(platform), rules=rules, candidate_pid=20,
+                 local_positive_control=True, inner=inner, outer=outer)
+    return dict(schema=SCHEMA, **binding, observer_proof=proof,
+                checks=list(CHECKS), verdict="ADMIT", reasons=[])
+
+
+def signed(record, key_id="sample", seed="sample"):
+    envelope = dict(key_id=key_id, admission=copy.deepcopy(record))
+    envelope["signature"] = base64.b64encode(sign(seed, canonical_bytes(envelope))).decode()
     return envelope
 
 
@@ -79,18 +94,8 @@ class AdmissionCase(unittest.TestCase):
 
     def prepare(self, platform, now=None):
         now = now or self.now
-        rules = render_platform_policy(platform)
-        self.policy.write_text(rules)
-        binding = dict(run="run-1", host_profile="isolated", artifact_sha256=sha256_file(self.artifact),
-                       policy_digest=sha256_file(self.policy), issued_at=stamp(now - dt.timedelta(seconds=30)),
-                       expires_at=stamp(now + dt.timedelta(minutes=2)))
-        inner = dict(pid=21, enabled=True, alive=True, denials={p: [i, i+1] for i, p in enumerate(PROBES)})
-        outer = dict(pid=22, enabled=True, alive=True, independent=True, scope="non_loopback",
-                     packets=0, bytes=0, unexpected_attempts=0)
-        self.proof = dict(**binding, profile=profile(platform), rules=rules, candidate_pid=20,
-                          local_positive_control=True, inner=inner, outer=outer)
-        self.record = dict(schema=SCHEMA, **binding, observer_proof=self.proof,
-                           checks=list(CHECKS), verdict="ADMIT", reasons=[])
+        self.record = admission_record(platform, self.artifact, self.policy, "isolated", now)
+        self.proof = self.record["observer_proof"]
 
     def verify(self, envelope=None, **overrides):
         return verify_admission(signed(self.record) if envelope is None else envelope, now=self.now,

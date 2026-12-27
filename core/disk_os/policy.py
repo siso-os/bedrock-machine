@@ -123,6 +123,7 @@ class Policy:
     processors: dict[str, Any] = field(default_factory=dict)
     # How to run a heavy job on another machine. Said to each one that starts here while the disk is nearly full.
     elsewhere: str = ""
+    require_admission: bool = False
     profile: str = ""
     role: str = ""
     catalog_paths: dict[str, str] = field(default_factory=dict)
@@ -140,7 +141,7 @@ class Policy:
         return ()
 
     @classmethod
-    def load(cls, explicit_path: str | None = None) -> Policy:
+    def load(cls, explicit_path: str | os.PathLike[str] | None = None, *, strict: bool = False) -> Policy:
         home = os.path.expanduser("~")
         candidates = [
             explicit_path,
@@ -152,9 +153,23 @@ class Policy:
             ),
         ]
         chosen: str | None = None
-        for cand in candidates:
-            if cand and os.path.isfile(os.path.expanduser(cand)):
-                chosen = os.path.expanduser(cand)
+        for index, cand in enumerate(candidates):
+            if not cand:
+                continue
+            path = os.path.expanduser(cand)
+            if strict:
+                # A configured policy may not silently fall back to another
+                # file or to the built-in defaults during a switch.
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    if index == len(candidates) - 1:
+                        continue
+                    raise
+                chosen = path
+                break
+            if os.path.isfile(path):
+                chosen = path
                 break
 
         default_sacred = tuple(os.path.join(home, name) for name in DEFAULT_SACRED_BASENAMES)
@@ -168,6 +183,16 @@ class Policy:
 
         with open(chosen, "r", encoding="utf-8") as handle:
             raw: dict[str, Any] = json.load(handle)
+
+        if not isinstance(raw, dict):
+            raise ValueError("policy must be an object")
+        switch = raw.get("erp_switch", {})
+        if (not isinstance(switch, dict) or set(switch) - {"require_admission"}
+                or type(switch.get("require_admission", False)) is not bool):
+            raise ValueError("erp_switch requires a boolean require_admission")
+        if raw.get("profile") == "production-box":
+            from disk_os.production_box import validate
+            validate(raw)
 
         def _paths(key: str, fallback: tuple[str, ...] = ()) -> tuple[str, ...]:
             vals = raw.get(key)
@@ -336,6 +361,7 @@ class Policy:
             job_cores=cores,
             processors=processors,
             elsewhere=str(raw.get("elsewhere") or ""),
+            require_admission=switch.get("require_admission", False),
             profile=profile_val,
             role=role_val,
             catalog_paths=catalog_paths,

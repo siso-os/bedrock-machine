@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import dataclasses
+import datetime as dt
 import io
 import json
 from pathlib import Path
@@ -11,11 +12,13 @@ import sys
 import tempfile
 import unittest
 
+from tests.local_admission.test_local_admission import admission_record, signed
 from tests.pg_fixture import primary, proof
 from tests.test_release_receiver import Box, PowerCut, sign
 from disk_os.erp_switch import cli, control
-from disk_os.erp_switch.contract import read_only_probe
+from disk_os.erp_switch.contract import Admission, read_only_probe
 from disk_os.erp_switch.supervisor import PHASES, Supervisor
+from disk_os.production_box import preset
 from disk_os.pg_recovery.pg import binaries
 from disk_os.pg_recovery.proof import digest
 from disk_os.release_receiver.disk import Disk, sha256_file
@@ -150,6 +153,78 @@ class Switch(unittest.TestCase):
         self.assertEqual(self.supervisor().recover()["action"], "EFFECTS_RECONCILED")
         with self.assertRaisesRegex(Refused, "sequence_not_newer"):
             self.sup.apply(**args)
+
+    def admission(self, now):
+        rules = self.root / "operator.rules"
+        envelope = self.root / "evidence.json"
+        record = admission_record("linux", self.second.parent / "app.tar.gz", rules, self.sup.receiver.profile, now)
+        envelope.write_text(json.dumps(signed(record, "rel-a", "a")))
+        return Admission(envelope, rules, "run-1")
+
+    def test_admission_tampered_while_closed_reverses_before_intent(self):
+        now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        admission = self.admission(now)
+        seen = []
+
+        def tamper(step):
+            seen.append(step)
+            if step == "switch COMMITTED_CLOSED":
+                self.assertEqual(control.read(self.pg), control.closed(1, 1))
+                evidence = json.loads(admission.envelope.read_bytes())
+                evidence["admission"]["observer_proof"]["inner"]["pid"] = 42
+                admission.envelope.write_text(json.dumps(evidence))
+
+        supervisor = self.supervisor(tamper)
+        supervisor.receiver.now = lambda: now
+        with self.assertRaisesRegex(Refused, "REJECT_INVALID_SIGNATURE"):
+            supervisor.apply(**self.inputs(self.second), admission=admission)
+        self.assertIn("switch COMMITTED_CLOSED", seen)
+        self.assertNotIn("switch OPEN_INTENT", seen)
+        self.assertEqual(self.sup.recover(), dict(action="REVERSED", writer_epoch=1, possible_writes=False))
+        self.assertEqual(control.read(self.pg), dict(control.closed(1, 1), writer=OLD))
+        self.assertEqual(self.sup._pointer(), OLD)
+        with self.assertRaises(Refused):
+            self.write(2, NEW)
+
+    def test_admission_expiry_during_probe_is_checked_while_fenced(self):
+        now = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+        admission = self.admission(now)
+        seen = []
+        supervisor = self.supervisor(seen.append)
+        supervisor.receiver.now = lambda: now
+
+        def expire(request):
+            nonlocal now
+            now += dt.timedelta(minutes=2)
+            return healthy(request)
+
+        with self.assertRaisesRegex(Refused, "REJECT_STALE_PROOF"):
+            supervisor.apply(**self.inputs(self.second, expire), admission=admission)
+        self.assertNotIn("switch OPEN_INTENT", seen)
+        self.assertEqual(self.sup._read()["phase"], "REVERSED")
+
+    def test_production_policy_and_admission_inputs_fail_closed_before_staging(self):
+        policy = self.root / "policy.json"
+        policy.write_text(json.dumps(preset()))
+        args = self.inputs(self.second)
+        admission = self.admission(self.sup.receiver.now())
+        with self.assertRaisesRegex(Refused, "admission_required"):
+            self.sup.apply(**args, disk_policy=policy)
+        with self.assertRaisesRegex(Refused, "unprotected_production_path"):
+            self.sup.apply(**args, disk_policy=policy, admission=admission)
+        with self.assertRaisesRegex(Refused, "REJECT_PROOF_BINDING_MISMATCH"):
+            self.sup.apply(**args, admission=dataclasses.replace(admission, run="other"), dry_run=True)
+        admission.envelope.write_text('{"verdict":"ADMIT","verdict":"ADMIT"}')
+        with self.assertRaisesRegex(Refused, "REJECT_INVALID_ADMISSION"):
+            self.sup.apply(**args, admission=admission)
+        self.assertEqual(self.sup.home.state()["highest_sequence"], 1)
+        self.assertEqual(control.read(self.pg)["writer"], OLD)
+
+    def test_interrupted_admission_seal_stops_legacy_switch(self):
+        (self.root / ".ADMISSION_SEALED.json.new").touch()
+        with self.assertRaisesRegex(NeedsHuman, "persistent_hold"):
+            self.sup.apply(**self.inputs(self.second))
+        self.assert_halted()
 
     def test_due_job_rejects_probe_before_open(self):
         seen = []
@@ -328,6 +403,11 @@ print(json.dumps(dict(request, allowed_status=200, denied_status=403, writes=0, 
         adapter.chmod(0o700)
         args = self.inputs(self.second)
         args["probe"] = adapter
+        admission = self.admission(self.sup.receiver.now())
+        policy = self.root / "policy.json"
+        policy.write_text(json.dumps(preset(protect=[str(self.base), str(self.root)])))
+        args.update(disk_policy=policy, admission=admission.envelope, admission_policy=admission.rules,
+                    admission_run=admission.run)
         options = [word for key, path in args.items() for word in ("--" + key.replace("_", "-"), str(path))]
         def invoke(*words):
             with contextlib.redirect_stdout(io.StringIO()) as out:

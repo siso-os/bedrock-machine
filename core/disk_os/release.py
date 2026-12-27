@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 _MODULES = """
 __init__ apfs archive atlas autopilot btrfs capacity catalog claims cli clones compress core_reset
 dedupe doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
-house hud kernels leases move_guard mutator native_fast optimize_audit packs policy
+house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
 pressure probe propose reapers redact release router saves scanner scratch seeds share sight spaces telemetry
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
