@@ -2,16 +2,44 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 import secrets
 import tarfile
 
+from ..local_admission import verify_admission
+from ..local_admission.contracts import outside_candidate
+from ..local_admission.observer import check_time
 from ..pg_recovery.logical import canonical
 from ..pg_recovery.proof import SHA
 from ..release_receiver import archive, ed25519
 from ..release_receiver.disk import sha256_file
 from ..release_receiver.errors import Refused
-from ..release_receiver.trust import KeyStore, canonical_bytes, read_manifest, whole
+from ..release_receiver.trust import KeyStore, canonical_bytes, read_manifest, strict_json, whole
+
+
+@dataclass(frozen=True)
+class Admission:
+    envelope: Path
+    rules: Path
+    run: str
+
+    def verify(self, receiver, candidate: Path, artifact: Path, expected_sha: str):
+        try:
+            outside_candidate(self.envelope, candidate)
+            evidence = strict_json(self.envelope.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            raise Refused("REJECT_INVALID_ADMISSION") from None
+        result = verify_admission(evidence, run=self.run, host_profile=receiver.profile,
+                                  artifact=artifact, candidate=candidate, policy=self.rules,
+                                  keys=receiver.keys_file, state=receiver.home.root, now=receiver.now())
+        if result["verdict"] != "ADMIT":
+            raise Refused(result["reasons"][0])
+        # Hashing a large archive can itself use the last seconds of a proof.
+        check_time(result, receiver.now())
+        if result["artifact_sha256"] != expected_sha:
+            raise Refused("REJECT_PROOF_BINDING_MISMATCH")
 
 
 def compatibility(keys: KeyStore, descriptor: dict, manifest: dict, previous_digest: str | None,

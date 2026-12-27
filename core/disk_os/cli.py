@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 GIB = 1024**3
 LOCAL_ONLY = "mac-client-local-only"
 STATES = ("healthy", "watch", "constrained", "hold", "emergency")
-_PROFILE_CHOICES = ("linux-vps", "linux-workstation", "mac-client", "mac-client-local-only", "mac-server")
+_PROFILE_CHOICES = ("production-box", "linux-vps", "linux-workstation", "mac-client", "mac-client-local-only", "mac-server")
 
 
 def default_state_db() -> str:
@@ -1587,7 +1587,7 @@ def build_parser() -> argparse.ArgumentParser:
     td.add_argument("--proof", default="")
 
     p_inst = sub.add_parser("install-agent", parents=[common], help="Rebuildable 1-command installer for Linux systemd / macOS LaunchAgents")
-    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client | mac-client-local-only | linux-vps|vps")
+    p_inst.add_argument("--profile", required=True, help="linux-workstation|laptop | mac-server|mini | mac-client|client | mac-client-local-only | linux-vps|vps | production-box")
     p_inst.add_argument("--home", default=None)
     p_inst.add_argument("--no-enable", action="store_true", help="Write unit files without starting timers/LaunchAgents")
     p_inst.add_argument("--stage-only", action="store_true", help="Stage units into ~/.local/state/siso-disk/staged-units without activating")
@@ -1673,7 +1673,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb = sub.add_parser("heartbeat", parents=[common], help="Emit strictly sanitized <=1 KB node heartbeat + burn-rate metrics")
     p_hb.add_argument("--strict-numeric", action="store_true", help="Emit only the small integer-only v2 object")
     p_hb.add_argument("--node", default="n0", help="Opaque node ID (<=16 chars, [a-z0-9_-], never hostname/tenant)")
-    p_hb.add_argument("--role", default=None, help="linux-workstation | mac-server | mac-client | linux-vps")
+    p_hb.add_argument("--role", default=None, help="linux-workstation | mac-server | mac-client | linux-vps | production-box")
     p_hb.add_argument("--floor", type=float, help="Free disk floor in GiB (default by role)")
     p_hb.add_argument("--no-record", action="store_true", help="Do not append sample to history.jsonl")
 
@@ -1736,9 +1736,13 @@ def survey_apart(args: argparse.Namespace, every_s: float | None = None) -> dict
     return {"taken": False, "apart": True}
 
 
+def _disk_profile(policy: Policy) -> str:
+    return policy.profile if policy.profile == "production-box" else _lazy("installed_profile")()
+
+
 def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db: str, hints: list[str]) -> dict[str, Any]:
     """One guard at a time. A second one sounds the alarm if it must and ends: on 24 Dec two waited for each other for two hours."""
-    profile = _lazy("installed_profile")()
+    profile = _disk_profile(policy)
     floor = _lazy("GUARD_FLOOR_GIB")[profile] if args.floor is None else args.floor
     _lazy("gib_bytes")(floor)
     store = _lazy("LeaseStore")(state_db)
@@ -2013,7 +2017,7 @@ def main(argv: list[str] | None = None) -> int:
                 file_issues=not args.no_issues,
                 git_garbage_age_hours=args.git_garbage_age_hours,
                 dedupe_budget_s=args.dedupe_budget,
-                floor_bytes=int(_lazy("GUARD_FLOOR_GIB")[_lazy("installed_profile")()] * 1024**3),
+                floor_bytes=int(_lazy("GUARD_FLOOR_GIB")[_disk_profile(policy)] * 1024**3),
             )
         elif args.command == "guard" and args.survey is not None:
             data = {"snapshot": _lazy("refresh_snapshot")(policy, db_path, every_s=args.survey)}
@@ -2150,7 +2154,7 @@ def main(argv: list[str] | None = None) -> int:
             store = _lazy("LeaseStore")(state_db) if args.apply else None
             data = _lazy("compact_sqlite")(args.path, policy=policy, store=store, apply=args.apply, tenant=args.tenant)
         elif args.command in ("capacity", "run"):
-            profile = args.profile or _lazy("installed_profile")()
+            profile = args.profile or _disk_profile(policy)
             floor = _lazy("GUARD_FLOOR_GIB")[profile] if args.floor is None else args.floor
             gb_fn = _lazy("gib_bytes")
             th_fn = _lazy("thousandths")
@@ -2233,7 +2237,7 @@ def main(argv: list[str] | None = None) -> int:
             data = _lazy("build_heartbeat")(
                 policy,
                 node_id=args.node,
-                role=args.role or _lazy("installed_profile")(),
+                role=args.role or _disk_profile(policy),
                 floor_gb=args.floor,
                 record_history=not args.no_record,
                 strict_numeric=args.strict_numeric,

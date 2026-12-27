@@ -44,6 +44,8 @@ bin/siso-client-health --collect       # 5 whole-number host metrics (no names, 
 python3 bin/emit-site-facts.py --check # verify live repo counts against site-facts.json
 ```
 
+For PostgreSQL hosts, see the [production box policy and switch admission requirements](docs/POSTGRESQL.md#production-box-policy).
+
 To preview or install user-level background timers, read what is protected in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#the-disk-and-memory-engine-coredisk_os) and add your own folders to `sacred_paths` in `policy.json` first:
 
 ```bash
@@ -59,11 +61,11 @@ Every count below is emitted directly from this checkout by [`bin/emit-site-fact
 
 | Guarantee / Check | Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated test suite (Linux + macOS CI parity) | **785** tests across **61** files (**738** shared · **22** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
-| Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** client-enroll sequence bugs + **12 / 12** PostgreSQL faults caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| Automated test suite (Linux + macOS CI parity) | **879** tests across **69** files (**831** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** client-enroll sequence bugs + **14 / 14** PostgreSQL faults caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Runtime dependencies & kernel boundary fence | **0** external runtime deps · **0** coding-agent refs in `core/`, `ops/`, `bin/` · **0** layer violations | Python 3.11+ stdlib only; `layers.json` holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
-| Sandbox timings (disposable tempdir, no host edits) | `15.17 ms` atomic quarantine undo (`darwin/x86_64` loaded; `<10 ms` atomic rename on idle disk) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+| Sandbox timings (disposable tempdir, no host edits) | Atomic quarantine undo, health collection, release status and disk diagnosis on the [recorded platform](docs/receipts/machine-timings.json) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 
 > **Honest boundary:** Power-cut resilience is proven by injecting `CutDisk` faults at every disk write and verifying `recover` restores or halts safely. It has not yet been tested by pulling physical AC power on live hardware.
 
@@ -78,7 +80,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 helpers (`core/native`) | None (Python stdlib only) |
 | [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **785** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
+| [`tests/`](tests) | **879** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 
