@@ -1,6 +1,7 @@
 """Fail-closed 6-tier (L0/L1/L1.5/L2/L3/L4) storage policy evaluator."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import math
 import os
@@ -44,6 +45,16 @@ def _expand(path: str) -> str:
             return os.path.realpath(expanded)
         except OSError:
             pass
+    if any(ch in expanded for ch in "*?["):
+        parts = expanded.split(os.sep)
+        cut = next((i for i, seg in enumerate(parts) if any(ch in seg for ch in "*?[")), len(parts))
+        prefix = os.sep.join(parts[:cut]) or os.sep
+        tail = os.sep.join(parts[cut:])
+        if os.path.exists(prefix):
+            try:
+                return os.path.normpath(os.path.join(os.path.realpath(prefix), tail))
+            except OSError:
+                pass
     return expanded
 
 
@@ -282,6 +293,16 @@ class Policy:
                     if not isinstance(pin_dirs, list) or not all(isinstance(d, str) and d.strip() for d in pin_dirs):
                         raise ValueError("cache_keep_latest entry 'pin_symlink_dirs' must be a list of path strings")
                     parsed_entry["pin_symlink_dirs"] = [_expand(d.strip()) for d in pin_dirs]
+                if "match_glob" in entry:
+                    mg = entry.get("match_glob")
+                    if not isinstance(mg, str) or not mg.strip() or "/" in mg:
+                        raise ValueError("cache_keep_latest entry 'match_glob' must be a non-empty basename glob without '/'")
+                    parsed_entry["match_glob"] = mg.strip()
+                if "pin_names" in entry:
+                    pn = entry.get("pin_names")
+                    if not isinstance(pn, list) or not all(isinstance(x, str) and x.strip() and "/" not in x for x in pn):
+                        raise ValueError("cache_keep_latest entry 'pin_names' must be a list of basename patterns without '/'")
+                    parsed_entry["pin_names"] = [x.strip() for x in pn]
                 keep_latest.append(parsed_entry)
 
         raw_ci_hold = raw.get("ci_hold_file")
@@ -436,6 +457,46 @@ class Policy:
             policy_source=chosen,
         )
 
+    @staticmethod
+    def _matches_worktree_root(norm: str, wt_root: str) -> bool:
+        if not any(ch in wt_root for ch in "*?["):
+            return norm == wt_root or norm.startswith(wt_root + os.sep)
+        # Match `norm` itself or any directory prefix of `norm` against a glob worktree root.
+        if fnmatch.fnmatchcase(norm, wt_root):
+            return True
+        cur = os.path.dirname(norm)
+        while cur and cur != os.path.dirname(cur):
+            if fnmatch.fnmatchcase(cur, wt_root):
+                return True
+            cur = os.path.dirname(cur)
+        return False
+
+    def _is_nested_linked_worktree(self, norm: str, primary_child: str) -> bool:
+        """True only when `norm` sits inside an explicitly declared deeper worktree root and is a linked worktree."""
+        matched_wt_root = False
+        for wt_root in self.worktree_roots:
+            # Must be strictly deeper than the primary repo root itself (e.g. `~/Projects/*/.worktrees`).
+            if len(wt_root) <= len(primary_child) and not any(ch in wt_root for ch in "*?["):
+                continue
+            if self._matches_worktree_root(norm, wt_root):
+                matched_wt_root = True
+                break
+        if not matched_wt_root:
+            return False
+        # Walk up from `norm` (strictly beneath `primary_child`) looking for a linked `.git` file.
+        cur = norm
+        while cur and cur != primary_child and cur.startswith(primary_child + os.sep):
+            dot_git = os.path.join(cur, ".git")
+            if os.path.isfile(dot_git) and not os.path.islink(dot_git):
+                return True
+            if os.path.isdir(dot_git):
+                return False
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return False
+
     def classify(self, path: str) -> tuple[str, str]:
         """Classify any path with L0-wins precedence and L4 fail-closed default."""
         norm = _expand(path)
@@ -449,13 +510,15 @@ class Policy:
             if name in parts and name.startswith("."):
                 return ("L0", f"sacred-segment:{name}")
         # A real clone (`.git` directory, not a linked worktree file or a symlinked lane) directly under a
-        # primary repo root is a person's primary checkout: everything inside it is L0.
+        # primary repo root is a person's primary checkout: everything inside it is L0, except a linked
+        # worktree explicitly declared under a deeper `worktree_roots` folder (e.g. `~/Projects/*/.worktrees`).
         for prim in self.primary_repo_roots:
             if norm.startswith(prim + os.sep):
                 child = os.path.join(prim, norm[len(prim) + 1 :].split(os.sep, 1)[0])
                 dot_git = os.path.join(child, ".git")
                 if not os.path.islink(child) and os.path.isdir(dot_git) and not os.path.islink(dot_git):
-                    return ("L0", "primary-clone")
+                    if not self._is_nested_linked_worktree(norm, child):
+                        return ("L0", "primary-clone")
 
         # Pinned cache paths fail closed to L4 (never auto-pruned as disposable L1 cache).
         for pin in self.cache_pin:
@@ -469,7 +532,7 @@ class Policy:
 
         # Worktree roots default to L2 candidate (subject to live git/proc proof).
         for wt_root in self.worktree_roots:
-            if norm == wt_root or norm.startswith(wt_root + os.sep):
+            if self._matches_worktree_root(norm, wt_root):
                 return ("L2", "worktree-root")
 
         # Archive roots route to L3 Vault offload.
