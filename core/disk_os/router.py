@@ -8,6 +8,7 @@ import shlex
 import time
 from typing import Any
 
+from disk_os.timebase import heartbeat_age_s
 from disk_os.fleet import GUARD_FLOOR_GIB, LOCAL_ONLY, STATES, installed_profile, pressure_state
 from disk_os.fleet_plane import (
     OPAQUE_ID_RE,
@@ -174,7 +175,7 @@ def _hb_to_snapshot(hb: dict[str, Any], now: float, extra_cpu: Any = None) -> di
             "memorystatus_level": None,
             "cpu_idle_pct": cpu_idle_pct,
             "cpu_cores_idle": cpu_cores_idle,
-            "hb_age_s": max(0, int(now - hb["ts"])),
+            "hb_age_s": heartbeat_age_s(hb["ts"], now)[0],
         }
     if not validate_heartbeat(hb)[0]:
         return None
@@ -196,7 +197,7 @@ def _hb_to_snapshot(hb: dict[str, Any], now: float, extra_cpu: Any = None) -> di
         "memorystatus_level": mem.get("memorystatus_level") if type(mem.get("memorystatus_level")) is int else None,
         "cpu_idle_pct": cpu_idle_pct,
         "cpu_cores_idle": cpu_cores_idle,
-        "hb_age_s": max(0, int(now - float(hb["ts"]))),
+        "hb_age_s": heartbeat_age_s(hb["ts"], now)[0],
     }
 
 
@@ -249,7 +250,9 @@ def _evaluate_candidate(
     disk_state = snap["disk_state"]
 
     # Hard rejection gates for live routing.
-    if hb_age_s > STALE_HB_S:
+    if hb_age_s < 0:
+        reasons.append("stale-heartbeat:clock-skew")
+    elif hb_age_s > STALE_HB_S:
         reasons.append(f"stale-heartbeat:{hb_age_s // 3600}h")
     if free_gb < 0 or headroom_gb <= 0:
         reasons.append("disk-below-floor")

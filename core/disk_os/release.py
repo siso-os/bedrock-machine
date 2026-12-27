@@ -21,7 +21,7 @@ __init__ apfs archive atlas autopilot btrfs capacity catalog claims cli clones c
 dedupe doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs policy
 pressure probe propose reapers redact release router saves scanner scratch seeds share sight spaces telemetry
-thin tiering tmpwatch topology tracker traits tune update usage
+thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
 _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()

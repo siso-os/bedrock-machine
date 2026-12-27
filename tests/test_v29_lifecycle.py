@@ -153,6 +153,8 @@ class V29Base(unittest.TestCase):
         row = conn.execute("SELECT payload_json FROM intents WHERE op_id=?", (op_id,)).fetchone()
         payload = json.loads(row[0])
         payload["purge_after"] = int(time.time()) - 1
+        if payload.get("quarantined_boot_s") is not None and payload.get("hold_s") is not None:
+            payload["quarantined_boot_s"] = float(payload["quarantined_boot_s"]) - float(payload["hold_s"]) - 1.0
         conn.execute("UPDATE intents SET payload_json=? WHERE op_id=?", (json.dumps(payload), op_id))
         conn.commit()
         conn.close()

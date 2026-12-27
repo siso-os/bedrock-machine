@@ -13,6 +13,7 @@ import subprocess
 import time
 from typing import Any
 
+from disk_os.timebase import heartbeat_age_s
 from disk_os.fleet import GUARD_FLOOR_GIB, LOCAL_ONLY, STATES, installed_profile, pressure_state, previous_state
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
@@ -323,7 +324,7 @@ def _read_latest_scan_metrics(index_db_path: str) -> dict[str, Any]:
         if not row:
             return out
         snap_id, snap_ts = int(row[0]), int(row[1])
-        out["scan_age_s"] = max(0, int(time.time()) - snap_ts)
+        out["scan_age_s"] = heartbeat_age_s(snap_ts, time.time())[0]
         cutoff_ns = int((time.time() - 48 * 3600) * 1e9)
         try:
             n_row = conn.execute("SELECT COUNT(*) FROM worktrees WHERE snapshot_id=?", (snap_id,)).fetchone()
@@ -714,7 +715,7 @@ def collect_fleet(
         if not hb:
             return (4 if item.get("status") in ("not-enrolled", "local-only") else 0, -1.0, display_node_id(item))
         if hb.get("v") == 2:
-            stale_v2 = time.time() - hb["ts"] > 7200
+            stale_v2 = bool(_stale_reason(hb["ts"], time.time()))
             return (1 if hb["state"] >= 3 else 2 if (hb["state"] or stale_v2) else 3, 999., display_node_id(item))
         ttf = float(hb["burn"]["days_to_floor"])
         rank = {"crit": 1, "warn": 2}.get(_next_action_for_hb(hb)[1], 3)
@@ -852,12 +853,24 @@ def _resource_note(hb: dict[str, Any]) -> str:
     return f" [pressure: {', '.join(notes)}]" if notes else ""
 
 
+def _stale_reason(ts: float | None, now: float) -> str:
+    if not _is_finite_num(ts):
+        return ""
+    age, skewed = heartbeat_age_s(ts, now)
+    if skewed:
+        return "clock skew"
+    return f"{age // 3600}h old" if age > 7200 else ""
+
+
+def _heartbeat_badge(ts: float, now: float) -> str:
+    reason = _stale_reason(ts, now).removesuffix(" old")
+    return f'<span class="badge badge-crit">STALE HB ({reason})</span>' if reason else ""
+
+
 def _next_action_for_hb(hb: dict[str, Any]) -> tuple[str, str]:
     """Compute the single highest-value next action for a fleet node."""
-    stale_s = time.time() - float(hb["ts"]) if _is_finite_num(hb.get("ts")) else 0.0
-    is_stale = stale_s > 7200
-    stale_h = max(0, int(stale_s) // 3600)
-    stale_note = f" (stale heartbeat, {stale_h}h old)" if is_stale else ""
+    reason = _stale_reason(hb.get("ts"), time.time())
+    stale_note = f" (stale heartbeat, {reason})" if reason else ""
     res_note = _resource_note(hb)
 
     if float(hb["disk"]["free_gb"]) < float(hb["disk"]["floor_gb"]):
@@ -865,8 +878,8 @@ def _next_action_for_hb(hb: dict[str, Any]) -> tuple[str, str]:
     alert = _memory_alert(hb)
     if alert:
         return (f"{alert[0]}{stale_note}", alert[1])
-    if is_stale:
-        return (f"STALE heartbeat ({stale_h}h old): refresh with siso-disk heartbeat{res_note}", "warn")
+    if reason:
+        return (f"STALE heartbeat ({reason}): refresh with siso-disk heartbeat{res_note}", "warn")
     if _scan_stale(hb):
         return (f"Scans stopped: run siso-disk doctor on this node and check its timers{res_note}", "warn")
     if hb["disk"].get("state") in ("hold", "emergency"):
@@ -926,12 +939,7 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
             )
             continue
         if validate_numeric_heartbeat(hb)[0]:
-            v2_age_s = max(0, now - int(hb["ts"]))
-            stale_badge = (
-                f' <span class="badge badge-crit">STALE HB ({v2_age_s // 3600}h)</span>'
-                if v2_age_s > 7200
-                else ""
-            )
+            stale_badge = _heartbeat_badge(hb["ts"], now)
             state_txt = html.escape(STATES[hb["state"]])
             rows_html.append(
                 f'<div class="node-card">{node_label} · {state_txt}{stale_badge} · '
@@ -966,7 +974,6 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
             last_ok_h = float(hb["ap"]["last_ok_h"])
             rec_24h = hb["ap"]["reclaimed_gb_24h"]
             p1 = int(hb["ap"]["p1"])
-            age_s = max(0, now - int(hb["ts"]))
 
             free_pct = min(100.0, max(2.0, (free_gb / total_gb) * 100.0))
             trans_pct = min(100.0 - free_pct, max(0.0, ((struct_gb - free_gb) / total_gb) * 100.0))
@@ -1001,8 +1008,8 @@ def render_fleet_html(fleet_data: dict[str, Any]) -> str:
                 stale_badges.append(f'<span class="badge badge-warn">OLD v{html.escape(nv)}</span>')
             elif _ver_tuple(nv) > _ver_tuple(ov):
                 stale_badges.append(f'<span class="badge badge-muted">NEWER v{html.escape(nv)}</span>')
-            if age_s > 7200:
-                stale_badges.append(f'<span class="badge badge-crit">STALE HB ({age_s // 3600}h)</span>')
+            if badge := _heartbeat_badge(hb["ts"], now):
+                stale_badges.append(badge)
             if hb["role"] != "linux-vps" and last_ok_h > 26.0:
                 stale_badges.append(f'<span class="badge badge-warn">AUTOPILOT {last_ok_h:.0f}h AGO</span>')
             if hb["role"] == "linux-vps":
