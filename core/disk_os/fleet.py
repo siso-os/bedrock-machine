@@ -16,13 +16,14 @@ import subprocess
 import time
 from typing import Any, Iterable
 
-from disk_os import house
+from disk_os import house, production_box
 from disk_os.btrfs import detect_engine
 
 xml_escape = partial(escape, quote=False)
 LOCAL_ONLY = "mac-client-local-only"
 PROFILE_ALIASES = {
     LOCAL_ONLY: LOCAL_ONLY,
+    production_box.PROFILE: production_box.PROFILE,
     "laptop": "linux-workstation",
     "linux-laptop": "linux-workstation",
     "linux": "linux-workstation",
@@ -81,7 +82,8 @@ def _darwin_chrome_code_sign_clone_dir() -> list[str]:
 MANAGED_WORKSPACES = frozenset({"SISO_Workspace", *house.HOUSE.get("workspaces", ())})
 # Lane names that are a repo's primary checkout (L0, read-only dedupe source).
 PRIMARY_LANE_NAMES = ("main", "live", "master", "trunk", "prod", "production", "release", "lander", "read-trunk")
-GUARD_FLOOR_GIB = {LOCAL_ONLY: 20.0, "mac-server": 30.0, "mac-client": 20.0, "linux-workstation": 40.0, "linux-vps": 23.0}
+GUARD_FLOOR_GIB = {production_box.PROFILE: production_box.FLOOR_GIB,
+                   LOCAL_ONLY: 20.0, "mac-server": 30.0, "mac-client": 20.0, "linux-workstation": 40.0, "linux-vps": 23.0}
 
 
 STATES = ("healthy", "watch", "constrained", "hold", "emergency")
@@ -286,6 +288,8 @@ def merge_policy(existing: dict[str, Any], template: dict[str, Any]) -> tuple[di
 def build_profile_policy(profile: str, home: str) -> dict[str, Any]:
     """Generate the policy for a machine role, plus the lane layout discovered under its workspaces."""
     prof = PROFILE_ALIASES.get(profile.lower())
+    if prof == production_box.PROFILE:
+        return production_box.preset()
     if prof and prof != "linux-vps":
         policy, _ = merge_policy(_build_profile_policy(prof, home), house.policy(prof, home))
         return _with_layout(policy, home)
@@ -297,7 +301,7 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
     prof = PROFILE_ALIASES.get(profile.lower())
     if not prof:
         raise ValueError(
-            f"unknown profile {profile!r}; expected linux-workstation | mac-server | mac-client | mac-client-local-only | linux-vps"
+            f"unknown profile {profile!r}; expected linux-workstation | mac-server | mac-client | mac-client-local-only | linux-vps | production-box"
         )
 
     base_sacred = [
@@ -450,7 +454,7 @@ def _compile_native_helper(install_root: str) -> str:
 
 
 def _render_systemd_units(bin_path: str, profile: str = "linux-workstation") -> dict[str, str]:
-    if profile == "linux-vps":
+    if profile in ("linux-vps", production_box.PROFILE):
         # Observe-only default for production servers: zero unattended mutations, <=128M RAM.
         return {
             "siso-disk-heartbeat.service": f"""[Unit]
@@ -462,7 +466,7 @@ Nice=19
 IOSchedulingClass=idle
 MemoryMax=128M
 CPUQuota=20%
-ExecStart={bin_path} heartbeat --role linux-vps --json
+ExecStart={bin_path} heartbeat --role {profile} --json
 """,
             "siso-disk-heartbeat.timer": """[Unit]
 Description=Run observe-only SISO Disk OS server heartbeat hourly
@@ -959,7 +963,7 @@ def install_agent(
     prof = PROFILE_ALIASES.get(profile.lower())
     if not prof:
         raise ValueError(
-            f"unknown profile {profile!r}; expected linux-workstation | mac-server | mac-client | mac-client-local-only | linux-vps"
+            f"unknown profile {profile!r}; expected linux-workstation | mac-server | mac-client | mac-client-local-only | linux-vps | production-box"
         )
 
     home = os.path.expanduser(home_dir or "~")
@@ -995,6 +999,8 @@ def install_agent(
     else:
         units = _render_systemd_units(bin_path, profile=prof)
 
+    if prof == production_box.PROFILE and not overwrite_policy and os.path.exists(policy_path):
+        production_box.validate(json.loads(Path(policy_path).read_text()))
     planned_files = [os.path.join(sched_dir, name) for name in sorted(units)]
     if refresh_units:
         if stage_only:

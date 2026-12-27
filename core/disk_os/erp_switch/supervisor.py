@@ -6,9 +6,13 @@ from pathlib import Path
 import re
 import tempfile
 
+from ..fleet import installed_profile
+from ..local_admission.interlock import held
 from ..pg_recovery.logical import canonical
 from ..pg_recovery.pg import Pg
 from ..pg_recovery.proof import digest, verify_binding, verify_set
+from ..policy import Policy
+from ..production_box import PROFILE
 from ..release_receiver import archive
 from ..release_receiver.disk import sha256_file
 from ..release_receiver.engine import HALTED, Receiver
@@ -16,7 +20,7 @@ from ..release_receiver.errors import NeedsHuman, Refused
 from ..release_receiver.fetch import Fetcher
 from ..release_receiver.trust import KeyStore, read_manifest, strict_json
 from . import control
-from .contract import compatibility, read_only_probe, signed_tree
+from .contract import Admission, compatibility, read_only_probe, signed_tree
 
 PHASES = ("RECOVER", "VERIFY", "STAGE", "RESTORE_PROVED", "FENCE", "CHECKPOINT", "EXPAND",
           "FLIP_CLOSED", "PROBE_READ_ONLY", "COMMITTED_CLOSED", "OPEN_INTENT", "ACTIVE",
@@ -80,7 +84,7 @@ class Supervisor:
         rec = None
         try:
             rec = self._read()
-            if self.home.halted_file.exists() or self.home.pause_file.exists() or self.home.pending_file.exists():
+            if self.home.halted_file.exists() or held(self.home.root) or self.home.pending_file.exists():
                 raise Refused("persistent_hold")
             pointer, previous = self._pointer(), self._pointer("previous")
             actual = control.read(self.pg)
@@ -135,7 +139,8 @@ class Supervisor:
             self._halt(rec, getattr(error, "code", "ambiguous_switch"))
 
     def apply(self, *, manifest: Path, artifact: Path, descriptor: Path, source_plan: Path,
-              store_plan: Path, recovery: Path, files: Path, probe, dry_run=False):
+              store_plan: Path, recovery: Path, files: Path, probe, dry_run=False,
+              admission: Admission | None = None, disk_policy: Path | None = None):
         r = self.receiver
         with contextlib.ExitStack() as stack:
             if not dry_run:
@@ -143,6 +148,16 @@ class Supervisor:
             prior, before = self._check(dry_run=dry_run)
             if prior and prior["phase"] not in STABLE:
                 raise Refused("recover_first")
+            policy = Policy.load(disk_policy, strict=True)
+            if installed_profile() == PROFILE and policy.profile != PROFILE:
+                raise Refused("production_policy_required")
+            if policy.require_admission and admission is None:
+                raise Refused("admission_required")
+            if policy.profile == PROFILE:
+                data = Path(self.pg.sql("SHOW data_directory"))
+                for path in (data, data / "pg_wal", recovery, files, self.home.root):
+                    if policy.classify(str(path.resolve()))[0] != "L0":
+                        raise Refused("unprotected_production_path")
             keys = KeyStore.load(r.keys_file)
             raw = manifest.read_bytes()
             signed = read_manifest(raw, keys, r.now())
@@ -162,6 +177,8 @@ class Supervisor:
             scratch = stack.enter_context(tempfile.TemporaryDirectory(dir=None if dry_run else self.home.incoming))
             package, _ = r._get_artifact(Path(scratch), Fetcher([], True, None), artifact, signed)
             r._check_space(signed, sum(archive.inspect(package).values()))
+            if admission is not None:
+                admission.verify(r, Path(scratch), package, signed["artifact_sha256"])
             proof = verify_set(self.pg, recovery, files, desc["recovery_set_digest"])
             release = f"{signed['version']}-seq{signed['sequence']}"
             if dry_run:
@@ -181,13 +198,13 @@ class Supervisor:
                 r.disk.copy_file(package, self.home.backups / (release + ".tar.gz"))
                 r.disk.sync_path(self.home.backups)
                 self._save(rec, "RESTORE_PROVED")
-                self._activate(rec, proof, files, probe)
+                self._activate(rec, proof, files, probe, admission)
             except Exception:
                 self._reverse(*self._check())
                 raise
             return self._receipt(rec)
 
-    def _activate(self, rec, proof, files, probe):
+    def _activate(self, rec, proof, files, probe, admission):
         off, active, jobs, _ = grants(rec)
         r, primary = self.receiver, rec["primary"]
         self._save(rec, "FENCE")
@@ -204,6 +221,14 @@ class Supervisor:
         signed_tree(r, rec["release_id"], rec["manifest_sha256"])
         self._save(rec, "COMMITTED_CLOSED")
         self._store_pointers(rec)
+        # The probe and pointer writes may outlive a proof. Re-read the
+        # envelope, host rules and installed archive while still fenced.
+        if admission is not None:
+            release = rec["release_id"]
+            admission.verify(r, self.home.releases / release, self.home.backups / (release + ".tar.gz"),
+                             installed["artifact_sha256"])
+        if held(self.home.root):
+            raise Refused("persistent_hold")
         self._save(rec, "OPEN_INTENT", possible_writes=True, writer_epoch=active["writer_epoch"])
         control.replace(self.pg, primary, off, active)
         r.disk.tick("switch GRANTED")

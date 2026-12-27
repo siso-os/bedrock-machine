@@ -57,6 +57,11 @@ ENROLL_BUGS = (  # planted sequence-monotonicity faults in ops/client_enroll.py
 
 
 PG_BUGS = (
+    ("a production policy accepts cleanup roots", "policy.py", "            validate(raw)", "            pass",
+     "test_production_box.ProductionBox.test_unsafe_overrides_and_missing_explicit_policy_are_refused"),
+    ("the final admission check is skipped", "erp_switch/supervisor.py",
+     "admission.verify(r, self.home.releases / release", "False and admission.verify(r, self.home.releases / release",
+     "test_erp_switch.Switch.test_admission_tampered_while_closed_reverses_before_intent"),
     ("post-base WAL goes unchecked", "pg_recovery/physical.py", "for name in expected:", "for name in ():",
      "test_pg_recovery.Recovery.test_missing_truncated_or_corrupt_wal"),
     ("a different timeline is accepted", "pg_recovery/physical.py", 'or ranges[0]["Timeline"] != timeline', "",
