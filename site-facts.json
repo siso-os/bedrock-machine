@@ -48,10 +48,10 @@
     "platform": "darwin/x86_64",
     "python": "3.12",
     "measurements_ms": {
-      "quarantine_undo_ms": 7.82,
-      "client_health_collect_ms": 68.7,
-      "release_receive_status_ms": 134.0,
-      "disk_doctor_sandbox_ms": 1528.9
+      "quarantine_undo_ms": 6.65,
+      "client_health_collect_ms": 67.6,
+      "release_receive_status_ms": 129.3,
+      "disk_doctor_sandbox_ms": 1513.4
     }
   },
   "packages": [
@@ -59,7 +59,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 62,
-      "lines": 35391
+      "lines": 35393
     },
     {
       "name": "release-receiver",
