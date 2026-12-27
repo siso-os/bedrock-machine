@@ -14,13 +14,16 @@ SISO_MOVE_GUARD_ROOTS (os.pathsep-separated) names where worktree `.git` files l
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_DECISIONS = ("/etc/siso/move-pins.md", "~/.config/siso-disk/move-pins.md")
+DEFAULT_LOCAL_PINS = "~/.config/siso-disk/pins.json"
 DEFAULT_ROOTS = ("~/worktrees", "~/Projects")
 # Folders the root scan never walks into: dependency trees and caches, never a worktree.
 SKIP = frozenset({"node_modules", ".venv", "venv", "__pycache__", ".cache", "Library", "target", "dist", "build",
@@ -55,6 +58,53 @@ def registers() -> list[str]:
     if os.environ.get("SISO_MOVE_GUARD_DECISIONS"):
         return [os.path.expanduser(os.environ["SISO_MOVE_GUARD_DECISIONS"])]
     return [os.path.expanduser(p) for p in DEFAULT_DECISIONS]
+
+
+def local_pins_path() -> str:
+    """Path to the local JSON pin register (SISO_DISK_PINS or ~/.config/siso-disk/pins.json)."""
+    override = os.environ.get("SISO_DISK_PINS")
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser(DEFAULT_LOCAL_PINS)
+
+
+def _load_local_pins(path: str) -> tuple[list[str] | None, str | None]:
+    """Load local JSON pins fail-closed. Returns (entries, error_message); (None, None) when absent."""
+    if not os.path.lexists(path):
+        return None, None
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return None, f"unreadable local pin register {path}: {exc}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, f"local pin register {path} must be a regular non-symlink file"
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"invalid local pin register {path}: {exc}"
+    if isinstance(raw, dict):
+        items = raw.get("pins")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return None, f"invalid local pin register {path}: expected list or {{\"pins\": [...]}}"
+    if not isinstance(items, list) or not all(isinstance(x, str) and x.strip() for x in items):
+        return None, f"invalid local pin register {path}: pins must be a list of non-empty strings"
+    return [x.strip() for x in items], None
+
+
+def _local_pin_hits(target: str, given: str, entries: list[str]) -> list[str]:
+    """Return every local pin entry that protects target (exact match, ancestor, descendant, or token)."""
+    hits: list[str] = []
+    for entry in entries:
+        if entry.startswith(("/", "~")):
+            resolved = os.path.realpath(os.path.expanduser(entry))
+            if _inside(target, resolved) or _inside(resolved, target):
+                hits.append(entry)
+                continue
+        if pins(target, given, entry):
+            hits.append(entry)
+    return hits
 
 
 def roots() -> list[str]:
@@ -200,7 +250,7 @@ def stores_inside(target: str, depth: int = STORE_DEPTH) -> list[str]:
 def check(path: str) -> Verdict:
     target = os.path.realpath(path)
     v = Verdict(target)
-    tried, text = registers(), None
+    tried, text, reg = registers(), None, ""
     for reg in tried:
         try:
             text = Path(reg).read_text(encoding="utf-8", errors="replace")
@@ -208,7 +258,17 @@ def check(path: str) -> Verdict:
         except OSError:
             continue
     lines = pins(target, path, text) if text is not None else []
-    if text is None:
+    use_local = (not os.environ.get("SISO_MOVE_GUARD_DECISIONS")) or bool(os.environ.get("SISO_DISK_PINS"))
+    pin_path = local_pins_path() if use_local else ""
+    local_entries, local_err = _load_local_pins(pin_path) if use_local else (None, None)
+    if local_err is not None:
+        v.refused.append(local_err)
+    elif local_entries is not None:
+        matched = _local_pin_hits(target, path, local_entries)
+        if matched:
+            shown_local = ", ".join(matched[:8]) + (f" and {len(matched) - 8} more" if len(matched) > 8 else "")
+            v.refused.append(f"pinned by {pin_path}: {shown_local}")
+    if text is None and local_entries is None and local_err is None:
         v.refused.append(f"no readable pin register (move-pins.md); tried: {', '.join(tried)}")
     elif lines:
         shown = ", ".join(map(str, lines[:8])) + (f" and {len(lines) - 8} more" if len(lines) > 8 else "")

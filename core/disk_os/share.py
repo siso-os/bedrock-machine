@@ -55,18 +55,83 @@ BORN_S = 10.0  # a new copy never makes its owner wait longer than this. Large f
 DATABASES = (".sqlite", ".sqlite3", ".db", ".duckdb", ".mdb", "-wal", "-shm", "-journal")
 HOOK = "siso-disk-share"
 FICLONE = 0x40049409  # <linux/fs.h>
+MIN_DB_HEADROOM_BYTES = 16 * 1024 * 1024  # 2.2x DB size + 16 MiB headroom floor before hint DB writes
 
 
 def roots(policy: Policy) -> tuple[str, ...]:
     return tuple(os.path.realpath(os.path.expanduser(root)) for root in policy.share.get("roots", ()))
 
 
+def _check_safe_db_path(db_path: str) -> str:
+    """Reject symlinked DB paths or parent traversal so an isolated share DB cannot escape its directory."""
+    if not db_path or "\n" in db_path or "\r" in db_path:
+        raise ValueError("invalid share DB path")
+    expanded = os.path.expanduser(db_path)
+    if not os.path.isabs(expanded):
+        raise ValueError(f"share DB path must be absolute: {db_path}")
+    if ".." in expanded.split(os.sep):
+        raise ValueError(f"share DB path must not traverse parents: {db_path}")
+    cur = expanded
+    while True:
+        if os.path.islink(cur):
+            raise ValueError(f"share DB path must not cross symlinks: {cur}")
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return expanded
+
+
+def ensure_db_headroom(db_path: str, *, min_extra_bytes: int = MIN_DB_HEADROOM_BYTES,
+                       free_bytes: int | None = None) -> int:
+    """Verify the target mount has at least 2.2 * db_size + min_extra_bytes free before writing hint state."""
+    parent = os.path.dirname(db_path) or "."
+    probe_dir = parent
+    while not os.path.exists(probe_dir):
+        nxt = os.path.dirname(probe_dir)
+        if nxt == probe_dir:
+            break
+        probe_dir = nxt
+    existing = 0
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            existing += os.path.getsize(db_path + suffix)
+    needed = int(existing * 2.2) + int(min_extra_bytes)
+    if free_bytes is None:
+        st = os.statvfs(probe_dir)
+        avail = st.f_bavail * st.f_frsize
+    else:
+        avail = free_bytes
+    if avail < needed:
+        raise OSError(errno.ENOSPC, f"insufficient headroom for share.sqlite: {avail} B free < {needed} B required", db_path)
+    return avail
+
+
+def book_path(store: LeaseStore, policy: Policy | None = None) -> str:
+    """Resolve share.sqlite path, supporting cache-mount isolation off state.sqlite's protected directory."""
+    share_cfg = (policy.share if policy and isinstance(policy.share, dict) else {}) or {}
+    explicit = share_cfg.get("db") or os.environ.get("SISO_DISK_SHARE_DB")
+    if isinstance(explicit, str) and explicit.strip():
+        return _check_safe_db_path(explicit.strip())
+    isolate = bool(share_cfg.get("isolate_db")) or os.environ.get("SISO_DISK_ISOLATE_SHARE_DB") == "1"
+    if isolate:
+        cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        return _check_safe_db_path(os.path.join(os.path.expanduser(cache_home), "siso-disk", "share.sqlite"))
+    return os.path.join(os.path.dirname(store.db_path), "share.sqlite")
+
+
 class Book:
     """Where each file was last seen, and which copies were done. Only a hint: losing it costs one slower round."""
 
-    def __init__(self, store: LeaseStore) -> None:
+    def __init__(self, store: LeaseStore, policy: Policy | None = None) -> None:
         self.new: dict[str, str] = {}  # what this run found, so that a preview, which writes nothing, still tells the truth
-        self.db = sqlite3.connect(os.path.join(os.path.dirname(store.db_path), "share.sqlite"), timeout=10.0)
+        self.db_path = book_path(store, policy)
+        parent = os.path.dirname(self.db_path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        self.db = sqlite3.connect(self.db_path, timeout=10.0)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS seen (oid TEXT PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID")
         self.db.execute("CREATE TABLE IF NOT EXISTS done (copy TEXT PRIMARY KEY, stamp TEXT NOT NULL) WITHOUT ROWID")
 
@@ -80,8 +145,9 @@ class Book:
 
     def learn(self, found: dict[str, str], keep: bool) -> None:
         self.new.update(found)
-        if not keep:
+        if not keep or not found:
             return
+        ensure_db_headroom(self.db_path)
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO seen VALUES (?, ?)",
                                 [(oid, os.fsencode(path).hex()) for oid, path in found.items()])
@@ -98,6 +164,7 @@ class Book:
         return row[0] if row else None
 
     def finish(self, copy: str, stamp: str) -> None:
+        ensure_db_headroom(self.db_path)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO done VALUES (?, ?)", (os.fsencode(copy).hex(), stamp))
 
@@ -325,7 +392,7 @@ def sweep(policy: Policy, store: LeaseStore, apply: bool = False, only: list[str
         return {**out, "off": True}
     deadline = time.monotonic() + budget_s
     held = frozenset(in_use()) if apply and _SYSTEM == "Darwin" else frozenset()
-    book = Book(store)
+    book = Book(store, policy=policy)
     with contextlib.closing(book.db):
         copies = [os.path.realpath(path) for path in only or _copies(where)]
         random.shuffle(copies)  # a copy that never rests must not use up the time of those after it, run after run
@@ -497,11 +564,12 @@ def born(copy: str, policy: Policy, store: LeaseStore) -> dict[str, Any]:
     copy = os.path.realpath(copy)
     if not any(copy.startswith(root + os.sep) for root in roots(policy)):
         return {"off": True}
-    book = Book(store)
+    book = Book(store, policy=policy)
     start = time.monotonic()
     with contextlib.closing(book.db):
         done = share_copy(copy, book, policy, apply=True, new=True, deadline=start + BORN_S)
         done["seconds"] = round(time.monotonic() - start, 2)
+        ensure_db_headroom(book.db_path)
         with book.db:
             book.db.execute("DELETE FROM births WHERE ts < ?", (int(time.time()) - 30 * 86400,))
             book.db.execute("INSERT INTO births VALUES (?, ?, ?, ?, ?, ?)", (
