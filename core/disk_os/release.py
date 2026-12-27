@@ -17,13 +17,14 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Installed releases need the same allowlist even without a Git checkout.
 _MODULES = """
-__init__ apfs archive atlas autopilot btrfs capacity catalog claims cli clones compress core_reset
+__init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_walls claims cli clones compress core_reset
 dedupe doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
-pressure probe propose reapers redact release router saves scanner scratch seeds share sight spaces telemetry
+pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces telemetry
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
+_PG_PLAN = "__init__ cli out_of_band_alert planner".split()
 _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
@@ -31,6 +32,7 @@ PUBLIC_FILES = (
     "bin/born", "bin/siso-disk", "bin/siso-release-receive", "bin/siso-vault-serve",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
+    *(f"core/disk_os/pg_plan/{name}.py" for name in _PG_PLAN),
     *(f"core/disk_os/pg_recovery/{name}.py" for name in _PG_RECOVERY),
     *(f"core/disk_os/erp_switch/{name}.py" for name in _ERP_SWITCH),
     *(f"core/disk_os/local_admission/{name}.py" for name in _LOCAL_ADMISSION),
