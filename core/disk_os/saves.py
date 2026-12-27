@@ -205,13 +205,25 @@ def sweep(copies: list[str], policy: Policy, store: LeaseStore, apply: bool = Fa
     return out
 
 
-def proof(copy: str, store: LeaseStore) -> dict[str, Any]:
+def proof(
+    copy: str,
+    store: LeaseStore,
+    *,
+    saved_map: dict[str, Any] | None = None,
+    asked: dict[str, dict[str, str]] | None = None,
+    verify_remote: bool = True,
+) -> dict[str, Any]:
     """The save that holds all that is here now, asked for on GitHub just now. `NotSaved` when there is none."""
-    row = load(store).get(copy)
+    row = (saved_map if saved_map is not None else load(store)).get(copy)
     if not row or row["shape"] != look(copy)["shape"]:
         raise NotSaved("no-save-of-what-is-here-now")
     if row["held"]:
         raise NotSaved(f"holds-a-file-that-may-not-leave:{row['held'][0][:80]}")
-    if _git(copy, "ls-remote", row["url"], row["ref"], timeout=60).split("\t")[0].strip() != row["commit"]:
-        raise NotSaved("the-save-is-not-on-the-remote")
+    if verify_remote:
+        remote_refs = asked.get(row["url"]) if asked is not None else None
+        if remote_refs is not None:
+            if remote_refs.get(row["ref"]) != row["commit"]:
+                raise NotSaved("the-save-is-not-on-the-remote")
+        elif _git(copy, "ls-remote", row["url"], row["ref"], timeout=20).split("\t")[0].strip() != row["commit"]:
+            raise NotSaved("the-save-is-not-on-the-remote")
     return {key: row[key] for key in ("commit", "tree", "ref", "url")}

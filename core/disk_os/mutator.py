@@ -12,7 +12,13 @@ from disk_os import move_guard, timebase
 from disk_os.fs_ops import FsOpError, safe_rename, safe_rmdir_beneath, safe_rmdir_tree, statx_info
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.policy import Policy
-from disk_os.scanner import _is_sensitive_ignored, discover_live_proc_paths, discover_service_referenced_paths
+from disk_os.scanner import (
+    _is_db_file,
+    _is_sensitive_ignored,
+    clean_tracked_db_relpaths,
+    discover_live_proc_paths,
+    discover_service_referenced_paths,
+)
 
 QUARANTINE_HOLD_S = 24 * 3600
 SCRATCH_QUARANTINE_HOLD_S = 72 * 3600
@@ -45,16 +51,48 @@ def _git_strict(repo: str, args: list[str], binary: bool = False, timeout: float
     return proc.stdout
 
 
-def _exhaustive_secret_and_l0_scan(root: str, policy: Policy) -> tuple[int, str | None]:
-    """Full-depth descriptor walk (fail-closed on unreadable dirs, P2-10) detecting secrets/DBs and L0 paths."""
+def _exhaustive_secret_and_l0_scan(
+    root: str,
+    policy: Policy,
+    *,
+    clean_tracked_dbs: frozenset[str] | None = None,
+    check_git_tracked_dbs: bool = False,
+) -> tuple[int, str | None]:
+    """Full-depth descriptor walk (fail-closed on unreadable dirs, P2-10) detecting secrets/DBs and L0 paths.
+
+    When `check_git_tracked_dbs=True` (or `clean_tracked_dbs` is provided), unmodified git-tracked
+    `.sqlite`/`.sqlite3`/`.db` files with zero live sidecars are exempted because Git already stores them.
+    Ignored/untracked/dirty DBs and all `.env`/`.pem`/`.key` files always fail closed.
+    """
     secrets = 0
     l0_hit: str | None = None
+    repo_db_cache: dict[str, frozenset[str]] = {}
+    if clean_tracked_dbs is not None:
+        repo_db_cache[root] = clean_tracked_dbs
+    repo_roots: list[str] = [root] if os.path.exists(os.path.join(root, ".git")) else []
 
     def _on_walk_err(err: OSError) -> None:
         raise SafetyRefusal(f"fail-closed: unreadable directory during safety scan: {err}", 4)
 
+    def _is_clean_tracked_db(file_path: str) -> bool:
+        if not check_git_tracked_dbs and clean_tracked_dbs is None:
+            return False
+        owner: str | None = None
+        for r in repo_roots:
+            if file_path.startswith(r + os.sep) and (owner is None or len(r) > len(owner)):
+                owner = r
+        if owner is None:
+            return False
+        dbs = repo_db_cache.get(owner)
+        if dbs is None:
+            dbs = clean_tracked_db_relpaths(owner)
+            repo_db_cache[owner] = dbs
+        rel = os.path.relpath(file_path, owner).replace(os.sep, "/")
+        return rel in dbs
+
     for cur, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=_on_walk_err):
         if cur != root and (".git" in dirs or ".git" in files):
+            repo_roots.append(cur)
             dirs[:] = [d for d in dirs if d != ".git"]
         else:
             dirs[:] = [d for d in dirs if d != ".git"]
@@ -69,6 +107,8 @@ def _exhaustive_secret_and_l0_scan(root: str, policy: Policy) -> tuple[int, str 
                 l0_hit = fp
                 return (secrets, l0_hit)
             if _is_sensitive_ignored(fn):
+                if _is_db_file(fn) and _is_clean_tracked_db(fp):
+                    continue
                 secrets += 1
     return (secrets, l0_hit)
 
@@ -106,7 +146,7 @@ def _mutation_preflight(
     if dirty_entries:
         raise SafetyRefusal(f"L4 refusal: {len(dirty_entries)} dirty/untracked item(s) in {real_path}", 4)
 
-    secrets, l0_hit = _exhaustive_secret_and_l0_scan(real_path, policy)
+    secrets, l0_hit = _exhaustive_secret_and_l0_scan(real_path, policy, check_git_tracked_dbs=True)
     if l0_hit:
         raise SafetyRefusal(f"L0 descendant refusal: {l0_hit}", 2)
     if secrets > 0:
@@ -143,7 +183,7 @@ def _scratch_preflight(real_path: str, policy: Policy) -> dict[str, Any]:
         raise SafetyRefusal(f"scratch refusal: {real_path} is not a top-level child of a declared scratch root", 2)
     if not os.path.isdir(real_path) or os.path.islink(real_path):
         raise SafetyRefusal(f"target missing or not a real directory: {real_path}", 2)
-    secrets, l0_hit = _exhaustive_secret_and_l0_scan(real_path, policy)
+    secrets, l0_hit = _exhaustive_secret_and_l0_scan(real_path, policy, check_git_tracked_dbs=True)
     if l0_hit:
         raise SafetyRefusal(f"L0 descendant refusal: {l0_hit}", 2)
     if secrets > 0:
@@ -710,6 +750,8 @@ def hibernate_worktree(
     dry_run: bool = False,
     *,
     min_bytes: int = 0,
+    live_paths: set[str] | None = None,
+    service_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """L1.5 Workspace Hibernation: fenced, anchored at worktree FD, zero tracked/secret/nested-repo loss."""
     real_path = os.path.realpath(wt_path)
@@ -724,11 +766,11 @@ def hibernate_worktree(
     owners = store.active_owners_for_path(real_path)
     if owners:
         raise LeaseError(f"active lease owners ({len(owners)}) hold {real_path}", 3)
-    live_paths = discover_live_proc_paths()
-    if any(lp == real_path or lp.startswith(real_path + os.sep) for lp in live_paths):
+    cur_live = discover_live_proc_paths() if live_paths is None else live_paths
+    if any(lp == real_path or lp.startswith(real_path + os.sep) for lp in cur_live):
         raise LeaseError(f"live process holds open fd/cwd in {real_path}", 3)
-    service_refs = discover_service_referenced_paths()
-    if any(sp == real_path or sp.startswith(real_path + os.sep) for sp in service_refs):
+    cur_services = discover_service_referenced_paths() if service_refs is None else service_refs
+    if any(sp == real_path or sp.startswith(real_path + os.sep) for sp in cur_services):
         raise LeaseError(f"installed systemd/LaunchAgent service references {real_path}", 3)
 
     tracked, gitlinks = _git_tracked_and_gitlinks(real_path)

@@ -1502,7 +1502,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--no-issues", action="store_true", help="Skip auto-filing local issues")
 
     p_auto.add_argument("--git-garbage-age-hours", type=float, default=24.0)
-    p_auto.add_argument("--dedupe-budget", type=float, default=300.0, help="Seconds for policy dedupe_groups (0 = off)")
+    p_auto.add_argument("--dedupe-budget", type=float, default=None, help="Seconds for policy dedupe_groups (default: 300 apply / 15 dry-run; 0 = off)")
+    p_auto.add_argument("--budget", type=float, default=None, help="Overall deadline budget in seconds for the autopilot run")
+    p_auto.add_argument("--skip-audit", action="store_true", help="Skip the trailing optimize_audit step")
 
     p_guard = sub.add_parser("guard", parents=[common], help="Hourly floor check: below the floor, run an escalated autopilot cycle")
     p_guard.add_argument("--floor", type=float, help="Free-space floor in GiB (default by installed profile)")
@@ -1527,6 +1529,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fc = sub.add_parser("finished", parents=[common],
                           help="Working copies whose commit is on the remote with nothing unsaved (dry-run by default)")
     p_fc.add_argument("--apply", action="store_true", help="Remove them; `undo OP_ID` brings one back")
+    p_fc.add_argument("--budget", type=float, default=None, help="Seconds budget before stopping (default: 60 dry-run / 300 apply)")
 
     p_sv = sub.add_parser("save", parents=[common],
                           help="Unsaved and unpushed work goes to a hidden ref of its own private repository (dry-run by default)")
@@ -2005,6 +2008,11 @@ def main(argv: list[str] | None = None) -> int:
             data = _lazy("archive_git_ref")(args.path, store, tenant=args.tenant, remote=args.remote, slug=args.slug, policy=policy)
         elif args.command == "autopilot":
             store = _lazy("LeaseStore")(state_db)
+            dedupe_budget = (
+                args.dedupe_budget
+                if args.dedupe_budget is not None
+                else (300.0 if args.apply else 15.0)
+            )
             data = _lazy("run_autopilot")(
                 policy,
                 store,
@@ -2016,8 +2024,10 @@ def main(argv: list[str] | None = None) -> int:
                 machine=args.machine,
                 file_issues=not args.no_issues,
                 git_garbage_age_hours=args.git_garbage_age_hours,
-                dedupe_budget_s=args.dedupe_budget,
+                dedupe_budget_s=dedupe_budget,
                 floor_bytes=int(_lazy("GUARD_FLOOR_GIB")[_disk_profile(policy)] * 1024**3),
+                budget_s=args.budget,
+                skip_audit=args.skip_audit,
             )
         elif args.command == "guard" and args.survey is not None:
             data = {"snapshot": _lazy("refresh_snapshot")(policy, db_path, every_s=args.survey)}
@@ -2065,8 +2075,9 @@ def main(argv: list[str] | None = None) -> int:
                     hints.append(f"Set `share.{'folders' if args.anywhere else 'roots'}` in the policy to switch this on.")
         elif args.command == "finished":
             store = _lazy("LeaseStore")(state_db)
+            fc_budget = args.budget if args.budget is not None else (300.0 if args.apply else 60.0)
             with (_lazy("run_lock")(os.path.join(os.path.dirname(store.db_path), "run.lock")) if args.apply else contextlib.nullcontext()):
-                data = _lazy("sweep_finished")(policy, store, args.apply)
+                data = _lazy("sweep_finished")(policy, store, args.apply, budget_s=fc_budget)
             if not data["enabled"]:
                 hints.append("Set `finished_copies` in the policy to switch this on.")
         elif args.command == "git-garbage":

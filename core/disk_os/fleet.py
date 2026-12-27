@@ -56,9 +56,162 @@ def _darwin_user_temp_dirs() -> list[str]:
     return out
 
 
+def _darwin_user_cache_dirs() -> list[str]:
+    """Return macOS per-user cache root (`DARWIN_USER_CACHE_DIR`, `/private/var/folders/.../C`) when present."""
+    if platform.system() != "Darwin":
+        return []
+    out: list[str] = []
+    try:
+        cache_dir = subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True, timeout=2).stdout.strip().rstrip("/")
+        if cache_dir.startswith("/") and os.path.isdir(cache_dir):
+            out.append(cache_dir)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if not out:
+        for tdir in _darwin_user_temp_dirs():
+            sib = os.path.normpath(os.path.join(tdir, "..", "C"))
+            if os.path.isdir(sib) and not os.path.islink(sib):
+                out.append(sib)
+    return out
+
+
+def _darwin_safe_user_cache_paths() -> list[str]:
+    """Explicitly safe regenerable subdirs inside `DARWIN_USER_CACHE_DIR` (never blanket `C/`)."""
+    out: list[str] = []
+    for cdir in _darwin_user_cache_dirs():
+        clang_dir = os.path.join(cdir, "clang")
+        if os.path.isdir(clang_dir) and not os.path.islink(clang_dir):
+            out.append(clang_dir)
+        try:
+            for entry in sorted(os.scandir(cdir), key=lambda e: e.name):
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                low = entry.name.lower()
+                if (
+                    (low.startswith("com.google.chrome") and "helper" in low)
+                    or (low.startswith("org.chromium.chromium") and "helper" in low)
+                    or low.startswith("node-compile-cache")
+                ):
+                    out.append(entry.path)
+        except OSError:
+            continue
+    return out
+
+
+def _common_app_cache_paths(home: str, *, is_darwin: bool) -> list[str]:
+    """Strictly disposable L1 app crashpad dumps, stale logs, and regenerable helper caches (age/live/L0 guarded)."""
+    if is_darwin:
+        return [
+            f"{home}/Library/Application Support/Google/Chrome for Testing/Crashpad/pending",
+            f"{home}/Library/Application Support/Google/Chrome/Crashpad/pending",
+            f"{home}/Library/Application Support/Chromium/Crashpad/pending",
+            f"{home}/Library/Caches/Electron",
+            f"{home}/Library/Caches/notion-updater/pending",
+            f"{home}/.config/gcloud/logs",
+            *_darwin_safe_user_cache_paths(),
+        ]
+    return [
+        f"{home}/.config/google-chrome/Crash Reports/pending",
+        f"{home}/.config/chromium/Crash Reports/pending",
+        f"{home}/.cache/electron",
+        f"{home}/.config/gcloud/logs",
+    ]
+
+
+def _discover_plugin_roots(home: str) -> list[str]:
+    """Discover tool `plugins/` directories carrying `installed_plugins.json` purely by structure."""
+    found: list[str] = []
+    candidates: list[str] = []
+    try:
+        for dot in sorted(os.scandir(home), key=lambda e: e.name):
+            if not dot.name.startswith(".") or dot.name in (".", "..") or dot.is_symlink() or not dot.is_dir(follow_symlinks=False):
+                continue
+            cand = os.path.join(dot.path, "plugins")
+            if os.path.isfile(os.path.join(cand, "installed_plugins.json")) and not os.path.islink(cand):
+                candidates.append(cand)
+    except OSError:
+        pass
+    cfg_dir = os.path.join(home, ".config")
+    if os.path.isdir(cfg_dir) and not os.path.islink(cfg_dir):
+        try:
+            for hub in sorted(os.scandir(cfg_dir), key=lambda e: e.name):
+                if hub.is_symlink() or not hub.is_dir(follow_symlinks=False):
+                    continue
+                direct = os.path.join(hub.path, "plugins")
+                if os.path.isfile(os.path.join(direct, "installed_plugins.json")):
+                    candidates.append(direct)
+                try:
+                    for seat in sorted(os.scandir(hub.path), key=lambda e: e.name):
+                        if seat.is_symlink() or not seat.is_dir(follow_symlinks=False):
+                            continue
+                        sp = os.path.join(seat.path, "plugins")
+                        if os.path.isfile(os.path.join(sp, "installed_plugins.json")):
+                            candidates.append(sp)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    seen: set[str] = set()
+    for p in candidates:
+        if os.path.isfile(os.path.join(p, "installed_plugins.json")) and not os.path.islink(p):
+            rp = os.path.normpath(p)
+            if rp not in seen:
+                seen.add(rp)
+                found.append(rp)
+    return found
+
+
+def _default_versioned_caches(home: str) -> list[dict[str, Any]]:
+    """Discover symlink-managed `~/.local/share/<tool>/versions` binary dirs pinned by `~/.local/bin/*`."""
+    out: list[dict[str, Any]] = []
+    local_bin = os.path.join(home, ".local", "bin")
+    share_root = os.path.normpath(os.path.join(home, ".local", "share"))
+    seen_roots: set[str] = set()
+    if os.path.isdir(local_bin) and os.path.isdir(share_root):
+        real_share = os.path.realpath(share_root)
+        try:
+            for entry in sorted(os.scandir(local_bin), key=lambda e: e.name):
+                if not entry.is_symlink():
+                    continue
+                try:
+                    target = os.path.realpath(entry.path)
+                except OSError:
+                    continue
+                parent = os.path.dirname(target)
+                if (
+                    os.path.basename(parent) == "versions"
+                    and parent.startswith(real_share + os.sep)
+                    and os.path.isdir(parent)
+                    and not os.path.islink(parent)
+                    and parent not in seen_roots
+                ):
+                    seen_roots.add(parent)
+                    out.append({
+                        "root": parent,
+                        "keep": 2,
+                        "skip_open": True,
+                        "allow_files": True,
+                        "min_age_hours": 24.0,
+                    })
+        except OSError:
+            pass
+    return out
+
+
 def _common_tmp_classes(uid: int) -> dict[str, list[str]]:
     return {
-        "cache": ["node-compile-cache", f"tsx-{uid}", "jiti", "v8-compile-cache-*", "biome-*", "vitest-cache-*"],
+        "cache": [
+            "node-compile-cache",
+            "node-compile-cache-*",
+            f"tsx-{uid}",
+            "jiti",
+            "v8-compile-cache-*",
+            "biome-*",
+            "vitest-cache-*",
+            "git-repack-*",
+            "git-repack.*",
+            "index-sites-*",
+        ],
         "spool": ["*.log", "quiet-pass-*.log", "sh-thd-*", "*-web-spool", "*-spool"],
         "ephemeral_harness": ["playwright_chromiumdev_profile-", "puppeteer_dev_chrome_profile-"],
         "fixture": ["tmp.", "audit-", "vitest-", "playwright-", "bwrap-", "ci-run-"],
@@ -155,7 +308,8 @@ def workspace_layout(home: str) -> dict[str, Any]:
     """
     out: dict[str, Any] = {
         "worktree_roots": [], "sacred_paths": [], "ephemeral_roots": [], "scratch_roots": [],
-        "dedupe_groups": [], "git_garbage_roots": [], "rescue_object_stores": [],
+        "cache_paths": [], "plugin_roots": [], "dedupe_groups": [], "git_garbage_roots": [],
+        "rescue_object_stores": [],
     }
     try:
         names = sorted(os.listdir(home))
@@ -201,8 +355,16 @@ def workspace_layout(home: str) -> dict[str, Any]:
         if has_lanes and os.path.isdir(scratch):
             out["ephemeral_roots"].append(scratch)
             out["scratch_roots"].append(scratch)
+        for ci_rel in ("node-compile", "node-compile-cache", os.path.join("npm", "_cacache")):
+            ci_dir = os.path.join(ws, "_data", "ci-cache", ci_rel)
+            if os.path.isdir(ci_dir) and not os.path.islink(ci_dir):
+                out["cache_paths"].append(ci_dir)
         if has_lanes:
             out["git_garbage_roots"].append(ws)
+    home_scratch = os.path.join(home, "scratch")
+    if os.path.isdir(home_scratch) and not os.path.islink(home_scratch):
+        out["scratch_roots"].append(home_scratch)
+    out["plugin_roots"].extend(_discover_plugin_roots(home))
     projects = os.path.join(home, "Projects")
     if os.path.isdir(projects):
         out["git_garbage_roots"].append(projects)
@@ -221,7 +383,8 @@ def workspace_layout(home: str) -> dict[str, Any]:
 
 def _with_layout(policy: dict[str, Any], home: str) -> dict[str, Any]:
     lay = workspace_layout(home)
-    for key in ("worktree_roots", "sacred_paths", "ephemeral_roots", "scratch_roots", "git_garbage_roots", "rescue_object_stores"):
+    for key in ("worktree_roots", "sacred_paths", "ephemeral_roots", "scratch_roots",
+                "cache_paths", "plugin_roots", "git_garbage_roots", "rescue_object_stores"):
         policy[key] = list(dict.fromkeys(list(policy.get(key, [])) + lay[key]))
     if lay.get("tmp_rescue_house") and "tmp_rescue_house" not in policy:
         policy["tmp_rescue_house"] = lay["tmp_rescue_house"]
@@ -336,6 +499,7 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
             "sqlite_watches": [],
         }
     if prof in ("mac-client", LOCAL_ONLY):
+        vc = _default_versioned_caches(home)
         return {
             **({"profile": LOCAL_ONLY, "tenant": "local"} if prof == LOCAL_ONLY else {}),
             "sacred_paths": base_sacred
@@ -350,7 +514,9 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 "/tmp/node-compile-cache",
                 f"{home}/.npm/_cacache",
             ]
+            + _common_app_cache_paths(home, is_darwin=True)
             + _darwin_chrome_code_sign_clone_dir(),
+            **({"cache_keep_latest": vc} if vc else {}),
             "worktree_roots": [
                 f"{home}/Projects",
             ],
@@ -363,6 +529,8 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/uv",
             ],
             "scan_roots": [f"{home}/Projects", f"{home}/.cache", f"{home}/.siso", f"{home}/.npm"]
+            + _darwin_user_temp_dirs()
+            + _darwin_user_cache_dirs()
             + _darwin_chrome_code_sign_clone_dir(),
             "sqlite_watches": [
                 f"{home}/.siso/userdata/state.sqlite",
@@ -372,6 +540,7 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
             "tmp_classes": _common_tmp_classes(os.getuid()),
         }
     if prof == "mac-server":
+        vc = _default_versioned_caches(home)
         return {
             "sacred_paths": base_sacred + [f"{home}/Library/Keychains"],
             "cache_paths": [
@@ -380,7 +549,9 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/tmp/node-compile-cache",
                 f"{home}/.npm/_cacache",
             ]
+            + _common_app_cache_paths(home, is_darwin=True)
             + _darwin_chrome_code_sign_clone_dir(),
+            **({"cache_keep_latest": vc} if vc else {}),
             "worktree_roots": [],
             "scratch_roots": [f"{home}/tmp"],
             "archive_roots": [],
@@ -391,6 +562,8 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
                 f"{home}/.cache/uv",
             ],
             "scan_roots": [f"{home}/.cache", f"{home}/Library/Caches", f"{home}/.siso", f"{home}/.npm"]
+            + _darwin_user_temp_dirs()
+            + _darwin_user_cache_dirs()
             + _darwin_chrome_code_sign_clone_dir(),
             "sqlite_watches": [
                 f"{home}/.siso/userdata/state.sqlite",
@@ -405,6 +578,7 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
             ],
         }
     uid = os.getuid()
+    vc = _default_versioned_caches(home)
     return {
         "sacred_paths": base_sacred,
         "cache_paths": [
@@ -414,7 +588,9 @@ def _build_profile_policy(profile: str, home: str) -> dict[str, Any]:
             "/tmp/node-compile-cache",
             f"/tmp/tsx-{uid}",
             f"{home}/.npm/_cacache",
-        ],
+        ]
+        + _common_app_cache_paths(home, is_darwin=False),
+        **({"cache_keep_latest": vc} if vc else {}),
         # ~/Projects holds primary clones (L0 when they own a real .git dir); lanes live under the workspaces.
         "primary_repo_roots": [f"{home}/Projects"],
         # A client's workspace stays whole-L0 through workspace_layout; a root in house.json only makes its lanes

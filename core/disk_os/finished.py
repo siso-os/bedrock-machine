@@ -6,12 +6,14 @@ time, and the space is back. `finished_copies` in the policy turns it on. Any do
 """
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import os
 import random
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import replace
 from typing import Any
@@ -21,6 +23,7 @@ from disk_os.archive import same_files
 from disk_os.fs_ops import FsOpError, _posix_safe_rmdir_beneath, safe_rmdir_beneath
 from disk_os.leases import LeaseError, LeaseStore
 from disk_os.mutator import PRIMARY_PROTECTED_NAMES, SafetyRefusal
+from disk_os.native_fast import resolve_native_fn
 from disk_os.policy import Policy
 from disk_os.scanner import (
     ProbeError,
@@ -31,6 +34,10 @@ from disk_os.scanner import (
     discover_worktrees,
 )
 from disk_os.scratch import _present_locally, git_run, is_regenerable_rel
+
+_REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_DISCOVER_LIVE = discover_live_proc_paths
+_HEX_OID_CHARS = frozenset("0123456789abcdefABCDEF")
 
 ACTION = "FINISHED_COPY"
 HOURS = ("landed_hours", "joined_hours", "pushed_hours", "saved_hours")
@@ -55,8 +62,27 @@ def in_use() -> set[str]:
     """Every path a process has open, runs in or was started with. A reading that fails raises: it is not "none"."""
     if os.path.isdir("/proc"):
         return discover_live_proc_paths(strict=True)
+    if subprocess.run is _REAL_SUBPROCESS_RUN and discover_live_proc_paths is _REAL_DISCOVER_LIVE:
+        native_live = resolve_native_fn("native_live_procs")
+        if native_live is not None:
+            try:
+                data = native_live(
+                    include_fds=True,
+                    include_argv=True,
+                    exclude_self_pid=os.getpid(),
+                    budget_ms=5000,
+                    timeout_s=8.0,
+                )
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") and not data.get("truncated"):
+                raw_paths = data.get("paths")
+                if isinstance(raw_paths, list):
+                    paths = {p for p in raw_paths if isinstance(p, str) and p}
+                    if paths:
+                        return paths
     files, running = (
-        subprocess.run(ask, capture_output=True, timeout=120, check=True).stdout.decode("utf-8", "surrogateescape")
+        subprocess.run(ask, capture_output=True, timeout=30, check=True).stdout.decode("utf-8", "surrogateescape")
         for ask in (["/usr/sbin/lsof", "-nP", "-u", str(os.getuid()), "-Fn"], ["/bin/ps", "-axww", "-o", "pid=,ppid=,args="]))
     held = {line[1:] for line in files.splitlines() if line.startswith("n/")}
     if not held or not running:
@@ -149,16 +175,94 @@ def _nothing_private(folder: str) -> None:
                 raise Keep(f"may-hold-a-secret:{name[:80]}")
 
 
-def _remote_says(copy: str, branch: str, asked: dict[str, dict[str, str]]) -> tuple[str, dict[str, str]]:
-    """The remote this copy belongs to, and what that remote lists right now. Each address is asked once a run."""
-    remote = git_run(copy, ["config", f"branch.{branch}.remote"])[1].decode().strip() if branch else ""
+def _fast_git_head_info(copy: str) -> tuple[str, str, str, str] | None:
+    """Resolve `(gitdir, common, head_oid, branch)` from `.git` files in pure Python without spawning git.
+
+    Returns None on any ambiguity (e.g., reftable, unborn HEAD, symref chain) so caller falls back to `git rev-parse`.
+    """
+    dot_git = os.path.join(copy, ".git")
+    try:
+        if not os.path.isfile(dot_git):
+            return None
+        with open(dot_git, "r", encoding="utf-8", errors="ignore") as fh:
+            line = fh.readline().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        gd = line[7:].strip()
+        if not gd:
+            return None
+        if not os.path.isabs(gd):
+            gd = os.path.join(copy, gd)
+        gitdir = os.path.realpath(gd)
+        commondir_file = os.path.join(gitdir, "commondir")
+        if not os.path.isfile(commondir_file):
+            return None
+        with open(commondir_file, "r", encoding="utf-8", errors="ignore") as fh:
+            cd = fh.readline().strip()
+        if not cd:
+            return None
+        if not os.path.isabs(cd):
+            cd = os.path.join(gitdir, cd)
+        common = os.path.realpath(cd)
+        with open(os.path.join(gitdir, "HEAD"), "r", encoding="utf-8", errors="ignore") as fh:
+            head_raw = fh.readline().strip()
+    except OSError:
+        return None
+    if head_raw.startswith("ref: "):
+        ref = head_raw[5:].strip()
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        oid = ""
+        for base in (gitdir, common):
+            ref_file = os.path.join(base, ref)
+            if os.path.isfile(ref_file):
+                try:
+                    with open(ref_file, "r", encoding="utf-8", errors="ignore") as fh:
+                        oid = fh.readline().strip()
+                except OSError:
+                    oid = ""
+                break
+        if not oid:
+            packed = os.path.join(common, "packed-refs")
+            if os.path.isfile(packed):
+                try:
+                    with open(packed, "r", encoding="utf-8", errors="ignore") as fh:
+                        for row in fh:
+                            if row.startswith(("#", "^")):
+                                continue
+                            parts = row.strip().split(" ", 1)
+                            if len(parts) == 2 and parts[1] == ref:
+                                oid = parts[0]
+                                break
+                except OSError:
+                    oid = ""
+        if len(oid) in (40, 64) and all(c in _HEX_OID_CHARS for c in oid):
+            return (gitdir, common, oid, branch)
+        return None
+    if len(head_raw) in (40, 64) and all(c in _HEX_OID_CHARS for c in head_raw):
+        return (gitdir, common, head_raw, "")
+    return None
+
+
+def _remote_name_and_url(copy: str, branch: str, timeout: float = 15.0) -> tuple[str, str]:
+    remote = git_run(copy, ["config", f"branch.{branch}.remote"], timeout=timeout)[1].decode().strip() if branch else ""
     remote = remote if remote not in ("", ".") else "origin"
-    url = _git(copy, "remote", "get-url", remote).strip()
+    url = _git(copy, "remote", "get-url", remote, timeout=timeout).strip()
+    return remote, url
+
+
+def _fetch_remote_refs(copy: str, remote: str, timeout: float = 20.0) -> dict[str, str]:
+    rc, out, _ = git_run(copy, ["ls-remote", "--symref", remote], timeout=timeout)
+    rows = [line.split("\t", 1) for line in out.decode("utf-8", "replace").splitlines() if "\t" in line]
+    return {} if rc else {("default" if what.startswith("ref: ") else name): what.replace("ref: ", "", 1)
+                          for what, name in rows}
+
+
+def _remote_says(copy: str, branch: str, asked: dict[str, dict[str, str]],
+                 timeout: float = 20.0) -> tuple[str, dict[str, str]]:
+    """The remote this copy belongs to, and what that remote lists right now. Each address is asked once a run."""
+    remote, url = _remote_name_and_url(copy, branch, timeout=min(15.0, timeout))
     if url not in asked:
-        rc, out, _ = git_run(copy, ["ls-remote", "--symref", remote], timeout=60)
-        rows = [line.split("\t", 1) for line in out.decode("utf-8", "replace").splitlines() if "\t" in line]
-        asked[url] = {} if rc else {("default" if what.startswith("ref: ") else name): what.replace("ref: ", "", 1)
-                                    for what, name in rows}
+        asked[url] = _fetch_remote_refs(copy, remote, timeout=timeout)
     if not asked[url]:
         raise Keep("the-remote-did-not-answer")
     return remote, asked[url]
@@ -184,25 +288,43 @@ def _joined(copy: str, branch: str, head: str, remote: str, listed: dict[str, st
 
 
 def judge(copy: str, policy: Policy, store: LeaseStore, busy: set[str], sessions: set[str], services: set[str],
-          asked: dict[str, dict[str, str]], leased: set[str] | None = None) -> dict[str, Any]:
+          asked: dict[str, dict[str, str]], leased: set[str] | None = None,
+          *, deadline: float | None = None, dirty_save_cache: dict[str, list[str]] | None = None,
+          saved_map: dict[str, Any] | None = None,
+          prechecked: tuple[str, str, int, str | None] | None = None,
+          need_file_walk: bool = False) -> dict[str, Any]:
     """What to write down before the copy goes. Raises `Keep` with the reason when it must stay."""
     from disk_os.autopilot import lane_dirty_save_files  # it imports this module
 
-    at = _left_alone(copy, policy, store, busy, sessions, services, leased=leased)
+    if prechecked is not None:
+        common, head, newest, fast_branch = prechecked
+    else:
+        common, head, newest, fast_branch = _left_alone(copy, policy, store, busy, sessions, services, leased=leased,
+                                                        deadline=deadline, skip_file_walk=True)
+        need_file_walk = True
     try:
-        if lane_dirty_save_files(copy, policy):
+        if lane_dirty_save_files(copy, policy, dir_cache=dirty_save_cache):
             raise Keep("unsaved-work-was-set-aside")
-        return _on_its_remote(copy, policy, asked, *at)
+        return _on_its_remote(copy, policy, asked, common, head, newest, fast_branch=fast_branch,
+                              deadline=deadline, need_file_walk=need_file_walk)
     except Keep as why:
         if str(why) not in UNSAVED or "saved_hours" not in policy.finished_copies:
             raise
-        return _on_a_save(copy, policy, store, str(why), *at)
+        return _on_a_save(copy, policy, store, str(why), common, head, newest,
+                          saved_map=saved_map, asked=asked, need_file_walk=need_file_walk, deadline=deadline)
 
 
 def _left_alone(copy: str, policy: Policy, store: LeaseStore, busy: set[str], sessions: set[str],
-                services: set[str], leased: set[str] | None = None) -> tuple[str, str, int]:
-    """Nobody uses this copy. Its repository, its commit and when it was last touched."""
-    from disk_os.autopilot import _worktree_newest_activity
+                services: set[str], leased: set[str] | None = None,
+                *, deadline: float | None = None,
+                skip_file_walk: bool = False) -> tuple[str, str, int, str | None]:
+    """Nobody uses this copy. Its repository, its commit, when it was last touched, and optional fast branch.
+
+    When `skip_file_walk=True`, checks fast worktree-scoped git activity (`worktree_activity_ns`, ~0.05ms) as a
+    provable lower bound (`newest >= git_activity`) and defers the full source-tree mtime walk until a copy
+    actually clears all cheap remote/dirty/save gates.
+    """
+    from disk_os.autopilot import _worktree_newest_activity, worktree_activity_ns
 
     if policy.classify(copy)[0] != "L2" or os.path.basename(copy) in PRIMARY_PROTECTED_NAMES:
         raise Keep("protected")
@@ -217,52 +339,97 @@ def _left_alone(copy: str, policy: Policy, store: LeaseStore, busy: set[str], se
     is_leased = (os.path.realpath(copy) in leased) if leased is not None else bool(store.active_owners_for_path(copy))
     if is_leased:
         raise Keep("leased")
-    gitdir, common, head = _git(copy, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
-                                "HEAD").split("\n")[:3]
+    fast = _fast_git_head_info(copy)
+    if fast is not None:
+        gitdir, common, head, fast_branch = fast
+    else:
+        call_t = min(30.0, max(1.0, deadline - time.monotonic())) if deadline is not None else 30.0
+        gitdir, common, head = _git(copy, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+                                    "HEAD", timeout=call_t).split("\n")[:3]
+        fast_branch = None
     if os.path.exists(os.path.join(gitdir, "locked")):
         raise Keep("locked")
     if any(os.path.exists(os.path.join(gitdir, name)) for name in MIDWAY):
         raise Keep("mid-merge")
     soonest = time.time() - float(policy.finished_copies["landed_hours"]) * 3600
-    newest, source = _worktree_newest_activity(copy, policy, int(soonest * 1e9))
+    if skip_file_walk:
+        newest, source = worktree_activity_ns(copy)
+    else:
+        newest, source = _worktree_newest_activity(copy, policy, int(soonest * 1e9), deadline=deadline)
     if newest is None or newest > soonest * 1e9:
         raise Keep(f"used-lately:{source}")
-    return common, head, newest
+    return common, head, newest, fast_branch
 
 
-def _on_a_save(copy: str, policy: Policy, store: LeaseStore, why: str, common: str, head: str, newest: int) -> dict[str, Any]:
+def _verify_file_walk_idle(copy: str, policy: Policy, cutoff_s: float, landed_cutoff_s: float,
+                           too_new_reason: str, deadline: float | None = None) -> int:
+    """Complete the full source-tree mtime walk right before declaring a copy removable."""
+    from disk_os.autopilot import _worktree_newest_activity
+
+    newest, source = _worktree_newest_activity(copy, policy, int(cutoff_s * 1e9), deadline=deadline)
+    if newest is None or newest > landed_cutoff_s * 1e9:
+        raise Keep(f"used-lately:{source}")
+    if newest > cutoff_s * 1e9:
+        raise Keep(too_new_reason)
+    return newest
+
+
+def _on_a_save(copy: str, policy: Policy, store: LeaseStore, why: str, common: str, head: str, newest: int,
+               *, saved_map: dict[str, Any] | None = None,
+               asked: dict[str, dict[str, str]] | None = None,
+               need_file_walk: bool = False,
+               deadline: float | None = None) -> dict[str, Any]:
     """The same for a copy whose unsaved work `saves` has put on GitHub, all of it and as it is now."""
     now = time.time()
     try:
-        kept = saves.proof(copy, store)
+        # Check local save presence/shape/held before age gate so `saved-but-too-new` never burns a live ls-remote.
+        saves.proof(copy, store, saved_map=saved_map, verify_remote=False)
     except saves.NotSaved as exc:
         raise Keep(f"{why}:{exc}") from exc
-    if newest > (now - float(policy.finished_copies["saved_hours"]) * 3600) * 1e9:
+    saved_cutoff = now - float(policy.finished_copies["saved_hours"]) * 3600
+    if newest > saved_cutoff * 1e9:
         raise Keep("saved-but-too-new")
+    try:
+        kept = saves.proof(copy, store, saved_map=saved_map, asked=asked, verify_remote=True)
+    except saves.NotSaved as exc:
+        raise Keep(f"{why}:{exc}") from exc
     _only_rebuilt(copy, policy, saved=True)
     if not same_files(copy, kept["tree"]):
         raise Keep(f"{why}:the-save-is-not-what-is-here")
+    if need_file_walk:
+        landed_cutoff = now - float(policy.finished_copies["landed_hours"]) * 3600
+        newest = _verify_file_walk_idle(copy, policy, saved_cutoff, landed_cutoff, "saved-but-too-new", deadline=deadline)
     branch = _git(copy, "rev-parse", "--abbrev-ref", "HEAD").strip()
     return {"head_oid": head, "branch": "" if branch == "HEAD" else branch, "remote": kept["url"], "common": common,
             "landed": False, "idle_hours": round((now - newest / 1e9) / 3600, 1), "saved": kept}
 
 
 def _on_its_remote(copy: str, policy: Policy, asked: dict[str, dict[str, str]], common: str, head: str,
-                   newest: int) -> dict[str, Any]:
+                   newest: int, *, fast_branch: str | None = None, deadline: float | None = None,
+                   need_file_walk: bool = False) -> dict[str, Any]:
     rule, now = policy.finished_copies, time.time()
-    branch = _git(copy, "rev-parse", "--abbrev-ref", "HEAD").strip()
-    branch = "" if branch == "HEAD" else branch
-    remote, listed = _remote_says(copy, branch, asked)
+    call_t = min(30.0, max(1.0, deadline - time.monotonic())) if deadline is not None else 30.0
+    if fast_branch is not None:
+        branch = fast_branch
+    else:
+        branch = _git(copy, "rev-parse", "--abbrev-ref", "HEAD", timeout=call_t).strip()
+        branch = "" if branch == "HEAD" else branch
+    remote, listed = _remote_says(copy, branch, asked, timeout=min(20.0, call_t))
     live = {commit for name, commit in listed.items() if name != "default"}
     if head not in live and _git(copy, "rev-list", "--count", head, "--not", *_present_locally(copy, live),
-                                 "--").strip() != "0":
+                                 "--", timeout=call_t).strip() != "0":
         raise Keep("not-on-the-remote")
     landed = _landed(copy, branch, head, remote, listed)
     joined = not landed and "joined_hours" in rule and _joined(copy, branch, head, remote, listed)
     hours = float(rule["joined_hours"] if joined else rule.get("pushed_hours", "inf"))
+    too_new = "joined-but-not-landed" if joined else "pushed-but-not-landed"
     if not landed and newest > (now - hours * 3600) * 1e9:
-        raise Keep("joined-but-not-landed" if joined else "pushed-but-not-landed")
+        raise Keep(too_new)
     _only_rebuilt(copy, policy)
+    if need_file_walk:
+        landed_cutoff = now - float(rule["landed_hours"]) * 3600
+        eff_cutoff = landed_cutoff if landed else (now - hours * 3600)
+        newest = _verify_file_walk_idle(copy, policy, eff_cutoff, landed_cutoff, too_new, deadline=deadline)
     return {"head_oid": head, "branch": branch, "remote": remote, "common": common, "landed": landed,
             "idle_hours": round((now - newest / 1e9) / 3600, 1)}
 
@@ -353,6 +520,48 @@ def save_all(policy: Policy, store: LeaseStore, apply: bool = False) -> dict[str
     return saves.sweep(copies, policy, store, apply)
 
 
+def _prefetch_remotes(
+    candidates: list[tuple[str, tuple[str, str, int, str | None]]],
+    asked: dict[str, dict[str, str]],
+    until: float,
+    max_workers: int = 6,
+) -> None:
+    """Resolve unique remote URLs in parallel so multi-repo sweeps never block serially on `git ls-remote`."""
+    unique_targets: dict[str, tuple[str, str]] = {}
+    for copy, (_common, _head, _newest, fast_branch) in candidates:
+        if time.monotonic() >= until:
+            break
+        try:
+            branch = fast_branch if fast_branch is not None else _git(copy, "rev-parse", "--abbrev-ref", "HEAD", timeout=5.0).strip()
+            branch = "" if branch == "HEAD" else branch
+            remote, url = _remote_name_and_url(copy, branch, timeout=5.0)
+        except (Keep, OSError, subprocess.SubprocessError):
+            continue
+        if url and url not in asked and url not in unique_targets:
+            unique_targets[url] = (copy, remote)
+    if len(unique_targets) <= 1:
+        return
+    rem = until - time.monotonic()
+    if rem <= 1.0:
+        return
+    call_timeout = min(20.0, max(2.0, rem))
+    workers = min(max_workers, len(unique_targets))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = {
+            pool.submit(_fetch_remote_refs, copy, remote, call_timeout): url
+            for url, (copy, remote) in unique_targets.items()
+        }
+        done, not_done = concurrent.futures.wait(futs.keys(), timeout=max(0.5, until - time.monotonic()))
+        for fut in done:
+            url = futs[fut]
+            try:
+                asked[url] = fut.result(timeout=0)
+            except Exception:
+                asked[url] = {}
+        for fut in not_done:
+            fut.cancel()
+
+
 def sweep(policy: Policy, store: LeaseStore, apply: bool = False, limit: int = 40, budget_s: float = 300.0) -> dict[str, Any]:
     """Remove every finished copy, or only say which. One at a time, and git looks once more before each.
 
@@ -373,23 +582,93 @@ def sweep(policy: Policy, store: LeaseStore, apply: bool = False, limit: int = 4
     if apply:
         out["why"] += _finish_cut_off(store, busy)
     asked: dict[str, dict[str, str]] = {}
+    dirty_save_cache: dict[str, list[str]] = {}
+    saved_map: dict[str, Any] = saves.load(store) if "saved_hours" in policy.finished_copies else {}
     copies = _copies(policy.worktree_roots)
-    for copy in random.sample(copies, len(copies)):
+    sampled = random.sample(copies, len(copies))
+
+    # Phase 1: fast local filtering (zero network calls and zero full-tree walks — uses git activity lower bound).
+    survivors: list[tuple[str, tuple[str, str, int, str | None]]] = []
+    for copy in sampled:
+        if time.monotonic() > until:
+            out["stopped"] = True
+            break
+        try:
+            pre = _left_alone(copy, policy, store, busy, sessions, services, leased=leased,
+                              deadline=until, skip_file_walk=True)
+            survivors.append((copy, pre))
+        except (Keep, SafetyRefusal, LeaseError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            why = str(exc)
+            key = why.split(":", 1)[0]
+            out["kept"][key] = out["kept"].get(key, 0) + 1
+            out["why"].append({"path": copy, "reason": why})
+
+    # Phase 2: parallelize unique remote ls-remote lookups across surviving candidates.
+    if survivors and not out.get("stopped"):
+        _prefetch_remotes(survivors, asked, until)
+
+    # Phase 3: evaluate read-only judge proofs (bounded parallel read-only git checks) and remove one at a time (INV-33).
+    asked_lock = threading.Lock()
+
+    def _judge_one(item: tuple[str, tuple[str, str, int, str | None]]) -> tuple[str, dict[str, Any] | None, str | None]:
+        copy, pre = item
+        if time.monotonic() > until:
+            return (copy, None, "__stopped__")
+        try:
+            # Copy dict snapshot on miss is protected by asked_lock for rare un-prefetched remotes.
+            with asked_lock:
+                local_asked = dict(asked)
+            proof = judge(copy, policy, store, busy, sessions, services, local_asked, leased=leased,
+                          deadline=until, dirty_save_cache=dirty_save_cache, saved_map=saved_map,
+                          prechecked=pre, need_file_walk=True)
+            if len(local_asked) > len(asked):
+                with asked_lock:
+                    asked.update(local_asked)
+            return (copy, proof, None)
+        except (Keep, SafetyRefusal, LeaseError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            return (copy, None, str(exc))
+
+    # Pre-warm dirty-save listings on main thread before read-only worker pool.
+    from disk_os.autopilot import lane_dirty_save_files as _lds
+    for copy, _ in survivors:
+        _lds(copy, policy, dir_cache=dirty_save_cache)
+
+    if len(survivors) >= 6 and time.monotonic() < until:
+        workers = min(4, len(survivors))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            judged = list(pool.map(_judge_one, survivors))
+    else:
+        judged = []
+        for item in survivors:
+            if len(out["removed"]) >= limit or time.monotonic() > until:
+                out["stopped"] = True
+                break
+            judged.append(_judge_one(item))
+
+    for copy, proof, why in judged:
+        if why == "__stopped__":
+            out["stopped"] = True
+            continue
+        if why is not None:
+            key = why.split(":", 1)[0]
+            out["kept"][key] = out["kept"].get(key, 0) + 1
+            out["why"].append({"path": copy, "reason": why})
+            continue
+        assert proof is not None
         if len(out["removed"]) >= limit or time.monotonic() > until:
             out["stopped"] = True
             break
         try:
-            proof = judge(copy, policy, store, busy, sessions, services, asked, leased=leased)
             if apply:
                 if _under(copy, in_use()) or _under(copy, open_sessions(policy)):
                     raise Keep("a-process-uses-it")
                 proof["op_id"] = _remove(copy, proof, policy, store)
             out["removed"].append({"path": copy, **proof})
         except (Keep, SafetyRefusal, LeaseError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
-            why = str(exc)
-            key = why.split(":", 1)[0]
+            err_why = str(exc)
+            key = err_why.split(":", 1)[0]
             out["kept"][key] = out["kept"].get(key, 0) + 1
-            out["why"].append({"path": copy, "reason": why})
+            out["why"].append({"path": copy, "reason": err_why})
     return out
 
 

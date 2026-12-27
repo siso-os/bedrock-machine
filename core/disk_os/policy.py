@@ -59,6 +59,8 @@ class Policy:
     package_stores: tuple[str, ...] = field(default_factory=tuple)
     # Globs matching dirs whose children are single agent sessions (see disk_os/ephemeral.py).
     ephemeral_roots: tuple[str, ...] = field(default_factory=tuple)
+    # Paths or globs matching agent `plugins/` directories containing `installed_plugins.json` + `data/*`.
+    plugin_roots: tuple[str, ...] = field(default_factory=tuple)
     rescue_sessions: tuple[str, ...] = field(default_factory=tuple)  # INV-15: globs whose old unsaved sessions are packed
     hibernation_dirs: tuple[str, ...] = DEFAULT_HIBERNATION_DIRS
     # Sibling-lane groups whose dependency trees are deduped into shared clones (disk_os/dedupe.py, INV-16):
@@ -206,6 +208,12 @@ class Policy:
             if isinstance(eph, list)
             else ()
         )
+        raw_plugins = raw.get("plugin_roots")
+        plugin_roots = (
+            tuple(os.path.expanduser(str(g)) for g in raw_plugins if isinstance(g, str) and g.strip())
+            if isinstance(raw_plugins, list)
+            else ()
+        )
         sacred = tuple(dict.fromkeys(default_sacred + _paths("sacred_paths")))
         hib = raw.get("hibernation_dirs")
         hib_dirs = (
@@ -259,6 +267,21 @@ class Policy:
                     if not isinstance(allow_git_cache, bool):
                         raise ValueError("cache_keep_latest entry 'allow_git_cache' must be a boolean")
                     parsed_entry["allow_git_cache"] = allow_git_cache
+                if "allow_files" in entry:
+                    allow_files = entry.get("allow_files")
+                    if not isinstance(allow_files, bool):
+                        raise ValueError("cache_keep_latest entry 'allow_files' must be a boolean")
+                    parsed_entry["allow_files"] = allow_files
+                if "min_age_hours" in entry:
+                    min_age = entry.get("min_age_hours")
+                    if isinstance(min_age, bool) or not isinstance(min_age, (int, float)) or not math.isfinite(float(min_age)) or float(min_age) < 0:
+                        raise ValueError("cache_keep_latest entry 'min_age_hours' must be a number >= 0")
+                    parsed_entry["min_age_hours"] = float(min_age)
+                if "pin_symlink_dirs" in entry:
+                    pin_dirs = entry.get("pin_symlink_dirs")
+                    if not isinstance(pin_dirs, list) or not all(isinstance(d, str) and d.strip() for d in pin_dirs):
+                        raise ValueError("cache_keep_latest entry 'pin_symlink_dirs' must be a list of path strings")
+                    parsed_entry["pin_symlink_dirs"] = [_expand(d.strip()) for d in pin_dirs]
                 keep_latest.append(parsed_entry)
 
         raw_ci_hold = raw.get("ci_hold_file")
@@ -407,6 +430,7 @@ class Policy:
             sqlite_watches=_paths("sqlite_watches"),
             package_stores=_paths("package_stores"),
             ephemeral_roots=ephemeral,
+            plugin_roots=plugin_roots,
             rescue_sessions=_strs("rescue_sessions", ()),
             hibernation_dirs=hib_dirs,
             policy_source=chosen,

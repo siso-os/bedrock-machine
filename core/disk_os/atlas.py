@@ -840,12 +840,21 @@ def _probe_pnpm_stores(home: str, policy: Policy, deadline: float, *, include_wa
 
 
 def _probe_vm_images(roots: list[str], deadline: float) -> list[dict[str, Any]]:
-    """Detect sparse VM disk images and estimate fstrim / sparse headroom (read-only stat)."""
+    """Detect sparse VM disk images on the same device and estimate fstrim / sparse headroom (read-only stat).
+
+    Never crosses mountpoints or follows symlinks onto external volumes into local SSD totals.
+    """
     found: dict[str, dict[str, Any]] = {}
+    lima_names = frozenset({"disk", "diffdisk", "basedisk", "datadisk", "docker.raw"})
     for root in roots:
-        if time.monotonic() > deadline or not os.path.isdir(root):
+        if time.monotonic() > deadline or not os.path.isdir(root) or os.path.islink(root):
             continue
-        stack = [(os.path.realpath(root), 0)]
+        real_root = os.path.realpath(root)
+        try:
+            root_dev = os.lstat(real_root).st_dev
+        except OSError:
+            continue
+        stack = [(real_root, 0)]
         while stack and time.monotonic() <= deadline:
             cur, depth = stack.pop()
             try:
@@ -854,12 +863,16 @@ def _probe_vm_images(roots: list[str], deadline: float) -> list[dict[str, Any]]:
                         try:
                             if e.is_dir(follow_symlinks=False):
                                 if depth < 4 and e.name not in _GIT_SKIP_DIRS and e.name != ".git":
-                                    stack.append((e.path, depth + 1))
+                                    dst = e.stat(follow_symlinks=False)
+                                    if dst.st_dev == root_dev:
+                                        stack.append((e.path, depth + 1))
                                 continue
                             low = e.name.lower()
-                            if not (low.endswith(_VM_DISK_EXTS) or low == "docker.raw"):
+                            if not (low.endswith(_VM_DISK_EXTS) or low in lima_names):
                                 continue
                             st = e.stat(follow_symlinks=False)
+                            if not stat_mod.S_ISREG(st.st_mode) or st.st_dev != root_dev:
+                                continue
                             alloc = int(getattr(st, "st_blocks", 0)) * 512
                             logical = int(st.st_size)
                             if max(alloc, logical) < 256 * MIB:
@@ -873,6 +886,7 @@ def _probe_vm_images(roots: list[str], deadline: float) -> list[dict[str, Any]]:
                             trim_candidate_bytes = alloc if (alloc >= 4 * GIB and logical > 0 and alloc / logical >= 0.65) else 0
                             found[rp] = {
                                 "path": rp,
+                                "same_device": True,
                                 "logical_bytes": logical,
                                 "allocated_bytes": alloc,
                                 "sparse_gap_bytes": sparse_gap,

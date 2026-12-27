@@ -38,7 +38,9 @@ from disk_os.fs_ops import FsOpError, safe_rmdir_beneath
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
 from disk_os.scanner import (
+    _is_db_file,
     _is_sensitive_ignored,
+    clean_tracked_db_relpaths,
     discover_live_proc_paths,
     discover_service_referenced_paths,
 )
@@ -194,20 +196,26 @@ def _on_a_remote(repo: str) -> set[str]:
     return {os.path.join(repo, row[2:]) for row in listed.split("\0") if row.startswith("H ")}
 
 
-def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | None, int, list[str]]:
-    """Walk one session: (hold_reason or None, apparent bytes, files to keep)."""
+def _inspect_session(
+    path: str,
+    root_dev: int,
+    cutoff: float,
+    *,
+    deadline: float | None = None,
+) -> tuple[str | None, int, list[str]]:
+    """Walk one session using os.scandir with bounded deadline: (hold_reason or None, apparent bytes, files to keep)."""
     total = 0
     found: dict[str, int] = {}
     repos: list[str] = []
     bare_repos: list[str] = []
-    failed = False
+    pending_dbs: list[tuple[str, str]] = []
+    stack: list[tuple[str, bool]] = [(path, False)]
+    checked = 0
 
-    def _on_err(_err: OSError) -> None:
-        nonlocal failed
-        failed = True
-
-    for cur, dirs, files in os.walk(path, topdown=True, followlinks=False, onerror=_on_err):
-        in_bulk = any(part in BULK_DIRS for part in os.path.relpath(cur, path).split(os.sep))
+    while stack:
+        if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+            return ("budget-exceeded", 0, [])
+        cur, in_bulk = stack.pop()
         if not in_bulk:
             # A dir's mtime moves when entries are added or removed: an empty, freshly made
             # scratchpad is activity even with no files in it.
@@ -216,34 +224,67 @@ def _inspect_session(path: str, root_dev: int, cutoff: float) -> tuple[str | Non
                     return ("recent-activity", 0, [])
             except OSError:
                 return ("unreadable-subdir", 0, [])
-        if not in_bulk and (".git" in dirs or ".git" in files):
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            return ("unreadable-dir-fail-closed", 0, [])
+
+        has_dot_git = False
+        sub_dirs: list[tuple[str, bool]] = []
+        file_entries: list[os.DirEntry[str]] = []
+        for entry in entries:
+            checked += 1
+            if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+                return ("budget-exceeded", 0, [])
+            name = entry.name
+            if name == ".git":
+                has_dot_git = True
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                return ("unreadable-subdir" if entry.is_dir(follow_symlinks=False) else "unreadable-file", 0, [])
+            if stat.S_ISDIR(st.st_mode):
+                if st.st_dev != root_dev or os.path.ismount(entry.path):
+                    return ("nested-mount", 0, [])
+                sub_dirs.append((entry.path, in_bulk or name in BULK_DIRS))
+            else:
+                file_entries.append((entry, st))  # type: ignore[arg-type]
+
+        if not in_bulk and has_dot_git:
             repos.append(cur)
         elif not in_bulk and cur != path and _is_bare_git_repo(cur) and _bare_repo_has_external_remote(cur, path):
             bare_repos.append(cur)
-        for d in dirs:
-            dp = os.path.join(cur, d)
-            try:
-                dst = os.lstat(dp)
-            except OSError:
-                return ("unreadable-subdir", 0, [])
-            if dst.st_dev != root_dev or os.path.ismount(dp):
-                return ("nested-mount", 0, [])
-        for fn in files:
-            fp = os.path.join(cur, fn)
-            try:
-                fst = os.lstat(fp)
-            except OSError:
-                return ("unreadable-file", 0, [])
+
+        for child_path, child_bulk in sub_dirs:
+            stack.append((child_path, child_bulk))
+
+        for entry, fst in file_entries:  # type: ignore[misc]
+            fn = entry.name
+            fp = entry.path
             if not in_bulk and _is_secret(fp, fst):
-                return (f"sensitive-file:{fn}", 0, [])
+                if _is_db_file(fn) and any(cur == r or cur.startswith(r + os.sep) for r in repos):
+                    pending_dbs.append((fp, fn))
+                else:
+                    return (f"sensitive-file:{fn}", 0, [])
             total += fst.st_size
             if in_bulk:
                 continue
             if fst.st_mtime > cutoff:
                 return ("recent-activity", 0, [])
             found[fp] = fst.st_size
-    if failed:
-        return ("unreadable-dir-fail-closed", 0, [])
+    if pending_dbs:
+        repo_db_cache: dict[str, frozenset[str]] = {}
+        for fp, fn in pending_dbs:
+            owner = max((r for r in repos if fp.startswith(r + os.sep)), key=len, default=None)
+            if owner is None:
+                return (f"sensitive-file:{fn}", 0, [])
+            dbs = repo_db_cache.get(owner)
+            if dbs is None:
+                dbs = clean_tracked_db_relpaths(owner)
+                repo_db_cache[owner] = dbs
+            if os.path.relpath(fp, owner).replace(os.sep, "/") not in dbs:
+                return (f"sensitive-file:{fn}", 0, [])
     for repo in repos:
         why = _repo_hold_reason(repo)
         if why:
@@ -537,7 +578,10 @@ def prune_ephemeral_sessions(
             held.append({"path": session, "reason": "active-lease"})
             continue
 
-        hold, size, notes = _inspect_session(real, st.st_dev, cutoff)
+        hold, size, notes = _inspect_session(real, st.st_dev, cutoff, deadline=deadline)
+        if hold == "budget-exceeded":
+            truncated = True
+            break
         if hold == "recent-activity":
             continue
         kept: str | None = None

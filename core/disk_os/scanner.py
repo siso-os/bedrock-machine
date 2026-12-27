@@ -30,11 +30,26 @@ _REAL_ISDIR = os.path.isdir
 _REAL_GLOB = glob.glob
 _REAL_CHECK_OUTPUT = subprocess.check_output
 
-SENSITIVE_IGNORED_SUFFIXES = (
-    ".env",  # also prod.env
+DB_FILE_SUFFIXES = (
     ".sqlite",
     ".sqlite3",
     ".db",
+)
+DB_SIDECAR_SUFFIXES = (
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".sqlite3-journal",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+)
+SENSITIVE_IGNORED_SUFFIXES = (
+    ".env",  # also prod.env
+    *DB_FILE_SUFFIXES,
+    *DB_SIDECAR_SUFFIXES,
     ".duckdb",
     ".pem",
     ".key",
@@ -192,14 +207,17 @@ def _alloc_bytes(st: os.stat_result) -> int:
 
 
 def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
-    """Compute allocated byte total (du semantics) and file count without crossing mountpoints."""
+    """Compute allocated byte total (du semantics) and file count without crossing mountpoints or symlink roots."""
     total = 0
     files = 0
     truncated = False
     try:
-        root_dev = os.lstat(root).st_dev
+        root_st = os.lstat(root)
     except OSError:
         return (0, 0, False)
+    if os.path.islink(root):
+        return (0, 0, False)
+    root_dev = root_st.st_dev
 
     stack = [root]
     checked = 0
@@ -219,9 +237,10 @@ def _bounded_tree_size(root: str, deadline: float) -> tuple[int, int, bool]:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    if st.st_dev != root_dev:
+                        continue
                     if entry.is_dir(follow_symlinks=False):
-                        if st.st_dev == root_dev:
-                            stack.append(entry.path)
+                        stack.append(entry.path)
                     else:
                         total += _alloc_bytes(st)
                         files += 1
@@ -608,11 +627,96 @@ class WorktreeReport:
         }
 
 
-def _count_sensitive_ignored(wt_path: str, max_depth: int = 4) -> int:
-    """Fast descriptor walk for ignored secrets/DBs without descending into node_modules."""
+def _is_db_file(relpath: str) -> bool:
+    base = os.path.basename(relpath.rstrip("/"))
+    low = base.lower()
+    if low.endswith((".example", ".sample", ".template", ".schema")):
+        return False
+    return any(low.endswith(suf) for suf in DB_FILE_SUFFIXES)
+
+
+def clean_tracked_db_relpaths(repo: str, timeout: float = 10.0) -> frozenset[str]:
+    """Return POSIX relative paths of unmodified git-tracked `.sqlite`/`.sqlite3`/`.db` files with no live sidecars.
+
+    Fail-closed: any git error, assume-unchanged/skip-worktree flag, local edit, or untracked
+    `-wal`/`-shm`/`-journal` sidecar removes the DB from the returned set so guards hold the worktree.
+    """
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", repo, "--no-optional-locks", "ls-files", "-v", "-z"],
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+        if ls_proc.returncode != 0:
+            return frozenset()
+        st_proc = subprocess.run(
+            ["git", "-C", repo, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+             "--ignored=no", "--untracked-files=no", "--no-renames"],
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+        if st_proc.returncode != 0:
+            return frozenset()
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+
+    tracked_normal: set[str] = set()
+    tracked_dbs: set[str] = set()
+    for raw in ls_proc.stdout.split(b"\x00"):
+        if len(raw) < 3 or raw[1:2] != b" ":
+            continue
+        flag = raw[:1]
+        if flag != b"H":
+            continue
+        rel = raw[2:].decode("utf-8", errors="surrogateescape")
+        tracked_normal.add(rel)
+        if _is_db_file(rel):
+            tracked_dbs.add(rel)
+
+    if not tracked_dbs:
+        return frozenset()
+
+    dirty: set[str] = set()
+    for raw in st_proc.stdout.split(b"\x00"):
+        if len(raw) < 4:
+            continue
+        dirty.add(raw[3:].decode("utf-8", errors="surrogateescape"))
+
+    clean: set[str] = set()
+    for rel in tracked_dbs:
+        if rel in dirty:
+            continue
+        full = os.path.join(repo, rel)
+        has_untracked_sidecar = False
+        for suf in ("-wal", "-shm", "-journal"):
+            side_full = full + suf
+            side_rel = rel + suf
+            if os.path.lexists(side_full) and (side_rel not in tracked_normal or side_rel in dirty):
+                has_untracked_sidecar = True
+                break
+        if not has_untracked_sidecar:
+            clean.add(rel)
+    return frozenset(clean)
+
+
+def _count_sensitive_ignored(
+    wt_path: str,
+    max_depth: int = 4,
+    tracked_clean_dbs: frozenset[str] | None = None,
+) -> int:
+    """Fast descriptor walk for ignored/untracked secrets & DBs without descending into node_modules.
+
+    Clean git-tracked `.sqlite`/`.sqlite3`/`.db` files (already in Git with no WAL/SHM/journal sidecar)
+    are not counted as ignored DBs; ignored/untracked/dirty DBs and all `.env`/`.pem`/`.key` files always count.
+    """
     skip = {".git", "node_modules", ".next", ".turbo", "target", "__pycache__", ".venv"}
     count = 0
     stack = [(wt_path, 0)]
+    resolved_dbs = tracked_clean_dbs
     while stack:
         cur, depth = stack.pop()
         if depth > max_depth:
@@ -625,6 +729,12 @@ def _count_sensitive_ignored(wt_path: str, max_depth: int = 4) -> int:
                         if name not in skip and depth < max_depth:
                             stack.append((entry.path, depth + 1))
                     elif _is_sensitive_ignored(name):
+                        if _is_db_file(name):
+                            if resolved_dbs is None:
+                                resolved_dbs = clean_tracked_db_relpaths(wt_path)
+                            rel = os.path.relpath(entry.path, wt_path).replace(os.sep, "/")
+                            if rel in resolved_dbs:
+                                continue
                         count += 1
         except OSError:
             continue
