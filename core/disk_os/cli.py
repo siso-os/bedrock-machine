@@ -774,7 +774,12 @@ def _anywhere_lines(found: dict[str, Any]) -> list[str]:
         return []
     if "error" in found:
         return [f"LARGE FILES: {found['error']}"]
-    left = ", ".join(f"{count} {why}" for why, count in sorted(found["skipped"].items(), key=lambda row: -row[1]))
+    skipped = found.get("skipped")
+    if isinstance(skipped, str):
+        return [f"LARGE FILES: skipped ({skipped})"]
+    if not isinstance(skipped, dict):
+        return []
+    left = ", ".join(f"{count} {why}" for why, count in sorted(skipped.items(), key=lambda row: -row[1]))
     lines = [f"LARGE FILES: {found['shared']} files {'now share' if found['mode'] == 'apply' else 'could share'} "
              f"{format_bytes(found['shared_bytes'])}, {found['already']} did already. {found['files']} files had another of their size. "
              f"Left alone: {left or 'none'}."]
