@@ -505,6 +505,70 @@ def _is_disposable_browser_udir(udir: str, home_tmp: str) -> bool:
     return False
 
 
+def _proc_identity(pid: int) -> str | None:
+    """Return a PID-reuse-resistant start identity for `pid`, or None if gone/unavailable (fail closed)."""
+    if pid <= 0:
+        return None
+    system = platform.system()
+    if system == "Linux":
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 1 :].split()
+        if len(fields) <= 19 or not fields[19].isdigit():
+            return None
+        return f"linux:{fields[19]}"
+    if system == "Darwin":
+        try:
+            r = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode != 0:
+            return None
+        lstart = (r.stdout or "").strip()
+        return f"darwin:{lstart}" if lstart else None
+    return None
+
+
+def _signal_verified(
+    pid: int,
+    sig: int,
+    expected_identity: str | None = None,
+    pidfd: int | None = None,
+    *,
+    _recycled: list[int] | None = None,
+) -> bool:
+    """Signal `pid` via a pinned pidfd or after proving its start identity still matches `expected_identity`."""
+    if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+        try:
+            signal.pidfd_send_signal(pidfd, sig)
+            return True
+        except OSError:
+            return False
+    if expected_identity is not None:
+        actual = _proc_identity(pid)
+        if actual is None or actual != expected_identity:
+            if actual is not None and _recycled is not None:
+                _recycled.append(pid)
+            return False
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
 def detect_orphaned_headless_browsers(
     procs: list[dict[str, Any]] | None = None,
     min_age_s: int = 600,
@@ -556,6 +620,7 @@ def detect_orphaned_headless_browsers(
             continue
         if p["age_s"] < min_age_s:
             continue
+        pid_identity = p["start_identity"] if "start_identity" in p else _proc_identity(p["pid"])
         if has_cdp_client(p["pid"]):
             continue
         desc: list[dict[str, Any]] = []
@@ -570,6 +635,10 @@ def detect_orphaned_headless_browsers(
             desc.append(cur)
             stack.extend(children_map.get(cpid, []))
         helper_pids = [d["pid"] for d in desc]
+        helper_identities = {
+            d["pid"]: (d["start_identity"] if "start_identity" in d else _proc_identity(d["pid"]))
+            for d in desc
+        }
         rss_bytes = (p["rss_kb"] + sum(d["rss_kb"] for d in desc)) * 1024
         orphans.append(
             {
@@ -581,6 +650,8 @@ def detect_orphaned_headless_browsers(
                 "helper_pids": helper_pids,
                 "helper_count": len(helper_pids),
                 "rss_bytes": rss_bytes,
+                "start_identity": pid_identity,
+                "helper_identities": helper_identities,
             }
         )
     return orphans
@@ -597,50 +668,112 @@ def reap_orphaned_headless_browsers(
     orphans = detect_orphaned_headless_browsers(procs=procs, min_age_s=min_age_s, has_cdp_client=has_cdp_client)
     stopped_pids: list[int] = []
     helper_pids_all: list[int] = []
+    skipped_recycled: list[int] = []
     total_rss = sum(int(o["rss_bytes"]) for o in orphans)
 
     if orphans and not dry_run:
-        targets: list[int] = []
-        for o in orphans:
-            pid = int(o["pid"])
-            hpids = [int(h) for h in o.get("helper_pids", [])]
-            for h in hpids:
+        allow_unverified = procs is not None
+        can_pidfd = (
+            platform.system() == "Linux"
+            and hasattr(os, "pidfd_open")
+            and hasattr(signal, "pidfd_send_signal")
+        )
+        pidfds: dict[int, int] = {}
+        stopped_set: set[int] = set()
+        try:
+            target_specs: list[tuple[int, str | None]] = []
+            seen_targets: set[int] = set()
+            orphan_main_pids: set[int] = set()
+
+            def _add_target(tpid: int, ident: str | None) -> None:
+                if tpid in seen_targets:
+                    return
+                seen_targets.add(tpid)
+                target_specs.append((tpid, ident))
+
+            for o in orphans:
+                pid = int(o["pid"])
+                orphan_main_pids.add(pid)
+                h_idents = o.get("helper_identities") or {}
+                for h in o.get("helper_pids", []):
+                    hid = int(h)
+                    _add_target(hid, h_idents.get(hid))
+                _add_target(pid, o.get("start_identity"))
+
+            active_targets: list[tuple[int, str | None]] = []
+            for tpid, expected_id in target_specs:
+                if expected_id is None and not allow_unverified:
+                    continue
+                pfd: int | None = None
+                if expected_id is not None and can_pidfd:
+                    try:
+                        cand_fd = os.pidfd_open(tpid)
+                    except OSError:
+                        cand_fd = None
+                    if cand_fd is not None:
+                        actual = _proc_identity(tpid)
+                        if actual is None or actual != expected_id:
+                            try:
+                                os.close(cand_fd)
+                            except OSError:
+                                pass
+                            if actual is not None:
+                                skipped_recycled.append(tpid)
+                            continue
+                        pidfds[tpid] = cand_fd
+                        pfd = cand_fd
+
+                if _signal_verified(
+                    tpid,
+                    signal.SIGTERM,
+                    expected_identity=expected_id,
+                    pidfd=pfd,
+                    _recycled=skipped_recycled,
+                ):
+                    stopped_set.add(tpid)
+                    if tpid in orphan_main_pids:
+                        stopped_pids.append(tpid)
+                    else:
+                        helper_pids_all.append(tpid)
+                    active_targets.append((tpid, expected_id))
+
+            deadline = time.monotonic() + 1.0
+            while active_targets and time.monotonic() < deadline:
+                alive: list[tuple[int, str | None]] = []
+                for tpid, expected_id in active_targets:
+                    if _signal_verified(
+                        tpid,
+                        0,
+                        expected_identity=expected_id,
+                        pidfd=pidfds.get(tpid),
+                        _recycled=skipped_recycled,
+                    ):
+                        alive.append((tpid, expected_id))
+                if not alive:
+                    active_targets = []
+                    break
+                active_targets = alive
+                time.sleep(0.08)
+
+            for tpid, expected_id in active_targets:
+                _signal_verified(
+                    tpid,
+                    signal.SIGKILL,
+                    expected_identity=expected_id,
+                    pidfd=pidfds.get(tpid),
+                    _recycled=skipped_recycled,
+                )
+        finally:
+            for pfd in pidfds.values():
                 try:
-                    os.kill(h, signal.SIGTERM)
+                    os.close(pfd)
                 except OSError:
                     pass
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            stopped_pids.append(pid)
-            helper_pids_all.extend(hpids)
-            targets.extend(hpids)
-            targets.append(pid)
-
-        deadline = time.monotonic() + 1.0
-        while targets and time.monotonic() < deadline:
-            alive = []
-            for t in targets:
-                try:
-                    os.kill(t, 0)
-                    alive.append(t)
-                except OSError:
-                    pass
-            if not alive:
-                targets = []
-                break
-            targets = alive
-            time.sleep(0.08)
-
-        for t in targets:
-            try:
-                os.kill(t, signal.SIGKILL)
-            except OSError:
-                pass
 
         if store is not None:
             for o in orphans:
+                if int(o["pid"]) not in stopped_set:
+                    continue
                 store.record_receipt(
                     tenant="local",
                     action="REAP_ORPHANED_HEADLESS_BROWSER",
@@ -655,10 +788,12 @@ def reap_orphaned_headless_browsers(
                     ],
                 )
 
+    skipped_recycled = list(dict.fromkeys(skipped_recycled))
     return {
         "dry_run": dry_run,
         "detected_count": len(orphans),
         "stopped_pids": stopped_pids,
+        "skipped_recycled": skipped_recycled,
         "helper_count": sum(int(o["helper_count"]) for o in orphans),
         "rss_bytes": total_rss,
         "orphans": orphans[:25],
