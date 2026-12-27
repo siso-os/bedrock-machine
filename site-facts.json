@@ -48,10 +48,10 @@
     "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 9.14,
-      "client_health_collect_ms": 91.5,
-      "release_receive_status_ms": 80.6,
-      "disk_doctor_sandbox_ms": 1593.9
+      "quarantine_undo_ms": 7.95,
+      "client_health_collect_ms": 104.3,
+      "release_receive_status_ms": 86.7,
+      "disk_doctor_sandbox_ms": 1434.2
     }
   },
   "packages": [

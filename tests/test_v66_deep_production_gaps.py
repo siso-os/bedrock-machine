@@ -20,6 +20,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -202,21 +203,44 @@ class PerfAndBudgetTests(V29Base):
             finished_copies={"landed_hours": 6, "pushed_hours": 48},
         )
         real_git_run = finished.git_run
+        lock = threading.Lock()
+        overlap = threading.Event()
+        in_flight = 0
+        max_in_flight = 0
+        ls_remote_calls = 0
 
-        def slow_ls_remote(repo, args, **kw):
+        def concurrent_ls_remote(repo, args, **kw):
+            nonlocal in_flight, max_in_flight, ls_remote_calls
             if args and args[0] == "ls-remote":
-                time.sleep(0.25)
+                with lock:
+                    ls_remote_calls += 1
+                    in_flight += 1
+                    if in_flight > max_in_flight:
+                        max_in_flight = in_flight
+                    if in_flight >= 3:
+                        overlap.set()
+                try:
+                    # Wait briefly for peer workers to enter concurrently; releases
+                    # immediately once >=3 ls-remote calls overlap (serial code stalls
+                    # with max_in_flight == 1 and fails deterministically).
+                    overlap.wait(timeout=1.0)
+                    return real_git_run(repo, args, **kw)
+                finally:
+                    with lock:
+                        in_flight -= 1
             return real_git_run(repo, args, **kw)
 
-        t0 = time.monotonic()
         with mock.patch("disk_os.finished.in_use", return_value=set()), \
                 mock.patch("disk_os.finished.discover_service_referenced_paths", return_value=set()), \
-                mock.patch("disk_os.finished.git_run", side_effect=slow_ls_remote):
+                mock.patch("disk_os.finished.git_run", side_effect=concurrent_ls_remote):
             out = finished.sweep(policy, self.store, apply=False, budget_s=15.0)
-        elapsed = time.monotonic() - t0
         self.assertEqual(len(out["removed"]), 5, out)
-        # 5 remotes * 0.25s serially >= 1.25s; parallel prefetch runs all 5 concurrently in ~0.35-0.85s.
-        self.assertLess(elapsed, 1.15, f"parallel ls-remote took too long: {elapsed:.2f}s")
+        self.assertEqual(ls_remote_calls, 5, f"expected 1 ls-remote per unique remote, got {ls_remote_calls}")
+        self.assertGreaterEqual(
+            max_in_flight,
+            3,
+            f"ls-remote ran without parallel prefetch (max_in_flight={max_in_flight})",
+        )
 
     def test_finished_and_autopilot_budget_and_shared_live_probe(self) -> None:
         wt_root = os.path.join(self.house, "_data", "worktrees", "app")
