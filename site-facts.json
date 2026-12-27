@@ -36,7 +36,7 @@
   "parity": {
     "ci_os_matrix": [
       "ubuntu-latest",
-      "macos-latest"
+      "macos-15-intel"
     ],
     "total_tests": 833,
     "shared_tests": 786,

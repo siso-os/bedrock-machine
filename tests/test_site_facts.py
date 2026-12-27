@@ -190,7 +190,7 @@ class SiteFacts(unittest.TestCase):
         self.assertEqual(counts["tests"], facts["parity"]["total_tests"])
         self.assertEqual((counts["runtimeDependencies"], counts["agentImportsInKernel"], counts["layerViolations"]),
                          (0, 0, 0))
-        self.assertEqual(facts["parity"]["ci_os_matrix"], ["ubuntu-latest", "macos-latest"])
+        self.assertEqual(facts["parity"]["ci_os_matrix"], ["ubuntu-latest", "macos-15-intel"])
         workflow = self.read(".github/workflows/ci.yml").decode()
         self.assertIn("runs-on: ${{ matrix.os }}", workflow)
         self.assertRegex(workflow, r"(?m)^      - name: [^\n]+\n        run: python3 -B bin/emit-site-facts\.py --check$")
