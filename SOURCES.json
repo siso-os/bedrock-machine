@@ -5,7 +5,7 @@
     {
       "name": "siso-disk-os",
       "repo": "https://github.com/siso-os/siso-disk-os",
-      "commit": "af3cf04c382a18fa87c9070758683e59388e1231",
+      "commit": "0fedff1bd645363d0aeab6eeff800c197fc972cc",
       "date": "2026-12-26",
       "license": "MIT",
       "mode": "parameterized",
@@ -433,6 +433,11 @@
           "from": "tests/test_ephemeral_harness_tmpwatch.py",
           "to": "tests/test_ephemeral_harness_tmpwatch.py",
           "mode": "parameterized"
+        },
+        {
+          "from": "tests/test_guard_capacity.py",
+          "to": "tests/test_guard_capacity.py",
+          "mode": "copied"
         },
         {
           "from": "tests/test_phase2_adversarial.py",
