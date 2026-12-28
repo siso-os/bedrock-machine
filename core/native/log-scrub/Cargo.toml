@@ -1,0 +1,23 @@
+[package]
+name = "siso-log-scrub"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Bounded-memory streaming log secret scrubber with zero external dependencies"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+panic = "deny"
+
+[profile.release]
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"

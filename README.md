@@ -77,7 +77,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 
 | Folder | Role | Allowed Dependencies |
 |---|---|---|
-| [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 helpers (`core/native`) | None (Python stdlib only) |
+| [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 & Rust helpers (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
 | [`tests/`](tests) | **879** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
@@ -95,6 +95,23 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | `bin/siso-client-health` | Emits strictly 5 whole numbers (`disk_free_mib`, `disk_total_mib`, `cpu_percent`, `services_healthy`, `services_failed`) — zero hostnames, paths, or logs |
 | `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
 | `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
+
+### Bounded Streaming Log Secret Scrubber (`core/native/log-scrub/`)
+
+[`siso-log-scrub`](core/native/log-scrub/Cargo.toml) is an optional, zero-dependency, MIT-licensed Rust (`std`-only, `#![deny(unsafe_code)]`) stdin-to-stdout log secret scrubber designed for pipelines that cannot trust upstream log lines:
+
+- **Hard 64 KiB per-line memory bound (`MAX_LINE = 65_536`):** drains oversized lines cleanly through the next `\n` without allocating and emits `[oversized log line omitted]`, preventing multi-GB line-flood OOMs.
+- **Three ordered redaction passes:** URL embedded credentials (`scheme://user:pass@host`) and sensitive query/fragment tokens (`?token=`, `?key=`, `?secret=`, cloud signatures), `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, and related schemes), and structured secret key/value fields (JSON, logfmt, headers, `password`, `secret`, `token`, `api_key`, `stream_key`, `private_key`, etc.) replaced with `<redacted>`.
+- **Byte-for-byte preservation:** non-secret lines, CRLF/LF line endings, and arbitrary non-UTF-8 bytes pass through untouched without panicking.
+
+Build, verify offline, and pipe logs through it:
+
+```bash
+cargo test --manifest-path core/native/log-scrub/Cargo.toml --offline --locked
+cargo clippy --manifest-path core/native/log-scrub/Cargo.toml --offline --locked --all-targets
+cargo build --release --manifest-path core/native/log-scrub/Cargo.toml --offline --locked
+some-service 2>&1 | core/native/log-scrub/target/release/siso-log-scrub
+```
 
 ---
 
