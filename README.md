@@ -112,6 +112,14 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 
 ## Run the Tests
 
+For the [Bedrock CI contract](bedrock-ci.json), check out [Bedrock v3.40.0](https://github.com/siso-os/siso-ecosystem/tree/v3.40.0) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the six repository folders.
+
+```bash
+NODE_COMPILE_CACHE="$HOME/.cache/bedrock-node" node ../bedrock/bin/siso-ci.ts run --clock pr
+```
+
+The `edit` clock checks boundaries. The `pr` and `trunk` clocks also check the two workflow pins and engine checkout, then verify that each downgrade fails.
+
 ```bash
 python3 tests/run.py                   # full parallel suite (a skip fails the run)
 python3 bin/emit-site-facts.py --check # verify zero drift on site-facts.json

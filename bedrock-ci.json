@@ -1,0 +1,18 @@
+{
+  "schema": "siso.bedrock-ci/1",
+  "checks": [
+    { "name": "boundary", "cmd": ["python3", "-B", "tests/run.py", "boundary"] },
+    { "name": "pin-drift", "cmd": ["node", ".github/check-pin-drift.mjs"] }
+  ],
+  "clocks": {
+    "edit": ["boundary"],
+    "pr": ["boundary", "pin-drift"],
+    "trunk": ["boundary", "pin-drift"]
+  },
+  "runner": { "runsOn": "ubuntu-24.04", "cacheDir": "build", "pgPoolMode": "off" },
+  "gates": {
+    "static": true,
+    "wiring-gate": { "config": "wiring-gate.config.json" }
+  },
+  "cachePolicy": { "edit": "read-only", "pr": "read-only", "trunk": "read-only" }
+}
