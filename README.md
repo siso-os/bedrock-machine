@@ -61,7 +61,7 @@ Every count below is emitted directly from this checkout by [`bin/emit-site-fact
 
 | Guarantee / Check | Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated test suite (Linux + macOS CI parity) | **879** tests across **69** files (**831** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated test suite (Linux + macOS CI parity) | **954** tests across **75** files (**906** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** client-enroll sequence bugs + **14 / 14** PostgreSQL faults caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Runtime dependencies & kernel boundary fence | **0** external runtime deps · **0** coding-agent refs in `core/`, `ops/`, `bin/` · **0** layer violations | Python 3.11+ stdlib only; `layers.json` holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
@@ -80,7 +80,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 & Rust helpers (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **879** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
+| [`tests/`](tests) | **954** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 
@@ -95,6 +95,26 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | `bin/siso-client-health` | Emits strictly 5 whole numbers (`disk_free_mib`, `disk_total_mib`, `cpu_percent`, `services_healthy`, `services_failed`) — zero hostnames, paths, or logs |
 | `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
 | `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
+
+### Schedule foreground jobs
+
+Use the same private state directory and budgets (whole CPU cores and MiB) for every caller on a host.
+
+```bash
+turn() { python3 ops/turn_scheduler.py --state "$HOME/.local/state/turns" --budget-cpu 4 --budget-ram 4096 "$@"; }
+turn run --cpu 2 --ram 1024 checks -- python3 -B tests/run.py boundary
+turn status
+turn run checks -- python3 -B tests/run.py boundary
+```
+
+[TurnScheduler](ops/turn_scheduler.py) reserves both resources atomically. A busy host returns exit 4. Omitted sizes use each kind's
+p95 over the last five runs (change with `--window`), initially the full budget. CPU and memory peaks are sampled estimates.
+For manual reservations use `id=$(turn acquire --pid "$$" --cpu 1 --ram 512 checks)` and `turn release "$id"`.
+
+For CPU placement, use `with CpuPool(directory, 4).acquire(2) as cpuset:` from [ops.cpu_pool](ops/cpu_pool.py)
+and pass the resulting range to the job runtime while holding the context. These reservations are cooperative.
+Before starting a disposable service, [verify_cgroup(unit_text, manager_path)](core/disk_os/cgroup_swap_guard.py)
+checks the merged service settings and the manager's `cgroup.controllers`. Inspect `ok` and the per-check `findings` for fixes.
 
 ### Bounded Streaming Log Secret Scrubber (`core/native/log-scrub/`)
 
