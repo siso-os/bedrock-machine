@@ -18,6 +18,7 @@ from typing import Any
 
 from disk_os.policy import Policy
 from disk_os.reapers import SKIP_DIRS, discover_git_dirs, git_temp_name
+from disk_os.scratch import strip_transient_git_config_env
 
 PACK_COUNT_THRESHOLD = 50
 MAX_FINDINGS = 25
@@ -45,18 +46,35 @@ def _pack_stats(git_dir: str) -> tuple[int, int, int]:
 
 
 def _git_config(git_dir: str, key: str, kind: str) -> str | None:
-    """Effective value of `key` (system/global/local, the same view git has) or None when unset/unreadable."""
+    """Effective persistent value of `key` (system/global/local) or None when unset/unreadable.
+
+    Strips transient `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT` shell overrides so running an audit inside
+    an agent shell does not mask repos that remain unprotected for background daemons and other shells.
+    """
+    env = strip_transient_git_config_env(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         r = subprocess.run(
             ["git", f"--git-dir={git_dir}", "config", f"--type={kind}", "--get", key],
             capture_output=True,
             text=True,
             timeout=_CONFIG_TIMEOUT_S,
-            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
+            env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _under_roots(path: str, roots: tuple[str, ...]) -> bool:
+    if not roots:
+        return False
+    real = os.path.realpath(path)
+    for root in roots:
+        if root == os.sep or real == root or real.startswith(root + os.sep):
+            return True
+    return False
 
 
 def gc_protection(git_dir: str) -> tuple[bool, bool]:
@@ -73,10 +91,12 @@ def git_pack_churn_findings(policy: Policy, pack_threshold: int = PACK_COUNT_THR
                             looked: dict[str, bool] | None = None) -> list[dict[str, Any]]:
     """Findings for repos with pack_count > threshold or tmp_pack_* present AND background gc/maintenance enabled.
 
-    `looked["all"]` says whether every repository was seen before the budget ran out: only then may a missing
-    finding close its issue."""
+    Cold repos inside `policy.archive_roots` with zero `tmp_*` files are skipped because nothing fetches into them;
+    archived repos with leftover `tmp_*` files are still flagged. `looked["all"]` says whether every repository was
+    seen before the budget ran out: only then may a missing finding close its issue."""
     deadline = time.monotonic() + BUDGET_S
     flagged: list[dict[str, Any]] = []
+    archive_roots = tuple(os.path.realpath(os.path.expanduser(r)) for r in policy.archive_roots if r)
     if looked is not None:
         looked["all"] = False
     for git_dir in discover_git_dirs(policy.git_garbage_roots):
@@ -84,6 +104,8 @@ def git_pack_churn_findings(policy: Policy, pack_threshold: int = PACK_COUNT_THR
             break
         packs, tmp_files, tmp_bytes = _pack_stats(git_dir)
         if packs <= pack_threshold and tmp_files == 0:
+            continue
+        if tmp_files == 0 and _under_roots(git_dir, archive_roots):
             continue
         gc_off, maint_off = gc_protection(git_dir)
         if gc_off and maint_off:
@@ -100,7 +122,11 @@ def git_pack_churn_findings(policy: Policy, pack_threshold: int = PACK_COUNT_THR
                 "severity": "CRITICAL" if tmp_bytes >= 1024**3 else "WARN",
                 "category": "git-pack-churn",
                 "title": f"Git repo can churn packs: missing {', '.join(missing)} ({os.path.basename(git_dir.rstrip('/')) or git_dir})",
-                "detail": f"{git_dir}: {'; '.join(why)}. Background `git gc --auto`/`git repack` killed mid-flight leaks tmp_pack_* and duplicate packs.",
+                "detail": (
+                    f"{git_dir}: {'; '.join(why)}. Background `git gc --auto`/`git repack` killed mid-flight "
+                    "leaks tmp_pack_* and duplicate packs. To protect every repo on this host at once: "
+                    "`git config --global gc.auto 0 && git config --global maintenance.auto false`."
+                ),
                 "recommended_fix": recommended_gc_fix(git_dir),
                 "estimated_reclaim_bytes": tmp_bytes,
             }

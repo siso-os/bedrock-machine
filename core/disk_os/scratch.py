@@ -85,6 +85,24 @@ def slugify(text: str, limit: int = 60) -> str:
     return slug[:limit]
 
 
+_TRANSIENT_GIT_CONFIG_ENV = ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+_TRANSIENT_GIT_CONFIG_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def strip_transient_git_config_env(env: dict[str, str]) -> dict[str, str]:
+    """Drop per-invocation `git -c` / shell-injected config overrides while keeping system/global config vars.
+
+    Agent shells often export `GIT_CONFIG_PARAMETERS` (or `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`)
+    for commands inside that shell only. Keeping those hides unprotected repos when checking persistent config.
+    `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, and `GIT_CONFIG_NOSYSTEM` stay intact.
+    """
+    return {
+        k: v
+        for k, v in env.items()
+        if k not in _TRANSIENT_GIT_CONFIG_ENV and not k.startswith(_TRANSIENT_GIT_CONFIG_PREFIXES)
+    }
+
+
 def _git_env() -> dict[str, str]:
     # GIT_NO_LAZY_FETCH=1 prevents partial/promisor clones from hitting GitHub during cat-file/rev-list probes.
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
@@ -98,6 +116,8 @@ def git_run(repo: str | None, args: list[str], timeout: float = 60.0, input_byte
     clone fetch what a checkout needs."""
     cmd = ["git"] + (["-C", repo] if repo else []) + ["--no-optional-locks", *args]
     env = _git_env()
+    if args and args[0] == "config":
+        env = strip_transient_git_config_env(env)
     if download:
         env.pop("GIT_NO_LAZY_FETCH", None)
     try:
