@@ -48,10 +48,10 @@
     "platform": "linux/x86_64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 6.29,
-      "client_health_collect_ms": 119.9,
-      "release_receive_status_ms": 126.4,
-      "disk_doctor_sandbox_ms": 1303.8
+      "quarantine_undo_ms": 11.92,
+      "client_health_collect_ms": 169.9,
+      "release_receive_status_ms": 294.1,
+      "disk_doctor_sandbox_ms": 1625.4
     }
   },
   "packages": [
