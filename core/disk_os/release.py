@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Installed releases need the same allowlist even without a Git checkout.
 _MODULES = """
-__init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_walls claims cli clones compress core_reset
+__init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset
 dedupe doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
 pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces telemetry
