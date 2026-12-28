@@ -112,6 +112,20 @@ class GitPacks(unittest.TestCase):
         for name in kept:
             self.assertTrue(os.path.exists(os.path.join(self.git_dir, "objects/pack", name)))
 
+    def test_transient_git_config_parameters_do_not_bypass_gc_auto_guard(self) -> None:
+        self.commits(5)
+        git(self.repo, "config", "--unset", "gc.auto")
+        transient = {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_CONFIG_PARAMETERS": "'gc.auto=0'",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "gc.auto",
+            "GIT_CONFIG_VALUE_0": "0",
+        }
+        with mock.patch.dict(os.environ, transient):
+            self.assertEqual(self.merge()["repos"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

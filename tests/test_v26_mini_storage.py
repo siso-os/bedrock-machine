@@ -594,6 +594,47 @@ class PackChurnAuditTests(unittest.TestCase):
         res = optimize_audit(self.policy)
         self.assertTrue(any(f["category"] == "git-pack-churn" for f in res["findings"]))
 
+    def test_ignores_transient_git_config_env_overrides(self) -> None:
+        self._packs(self.bare, 51)
+        transient = {
+            "GIT_CONFIG_PARAMETERS": "'gc.auto=0' 'maintenance.auto=false'",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "gc.auto",
+            "GIT_CONFIG_VALUE_0": "0",
+            "GIT_CONFIG_KEY_1": "maintenance.auto",
+            "GIT_CONFIG_VALUE_1": "false",
+        }
+        with mock.patch.dict(os.environ, transient):
+            found = self._by_dir()
+        self.assertIn(os.path.realpath(self.bare), found)
+
+    def test_global_git_config_protects_all_repos_and_detail_mentions_global_fix(self) -> None:
+        self._packs(self.bare, 51)
+        self._packs(self.normal_git, 51)
+        found = self._by_dir()
+        self.assertEqual(len(found), 2)
+        for f in found.values():
+            self.assertIn("git config --global gc.auto 0 && git config --global maintenance.auto false", f["detail"])
+        global_cfg = os.path.join(self.tmp, "global-gitconfig")
+        _write(global_cfg, b"[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": global_cfg}):
+            self.assertEqual(git_pack_churn_findings(self.policy), [])
+
+    def test_archive_roots_skipped_without_tmp_packs_but_flagged_with_tmp_packs(self) -> None:
+        archive_root = os.path.join(self.root, "_data", "archive")
+        archived_repo = os.path.join(archive_root, "2026-01-01-old", "sample")
+        subprocess.run(["git", "init", "-q", archived_repo], check=True)
+        archived_git = os.path.join(archived_repo, ".git")
+        self._packs(archived_git, 55)
+        policy = Policy(git_garbage_roots=(self.root,), archive_roots=(archive_root,), policy_source="t")
+        # Cold archive repo with 0 tmp_pack_* files is skipped.
+        self.assertEqual(git_pack_churn_findings(policy), [])
+        # Adding an actual tmp_pack_* file flags it with accurate reclaim bytes.
+        _write(os.path.join(archived_git, "objects", "pack", "tmp_pack_LEAK"), b"x" * 1024)
+        found = {f["fingerprint"].split(":", 2)[2]: f for f in git_pack_churn_findings(policy)}
+        self.assertEqual(set(found), {os.path.realpath(archived_git)})
+        self.assertEqual(found[os.path.realpath(archived_git)]["estimated_reclaim_bytes"], 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

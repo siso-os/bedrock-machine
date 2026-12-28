@@ -14,7 +14,7 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 931,
+    "tests": 935,
     "testFiles": 74,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
@@ -38,8 +38,8 @@
       "ubuntu-latest",
       "macos-15-intel"
     ],
-    "total_tests": 931,
-    "shared_tests": 883,
+    "total_tests": 935,
+    "shared_tests": 887,
     "linux_only_tests": 23,
     "macos_only_tests": 25
   },
@@ -48,10 +48,10 @@
     "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 9.78,
-      "client_health_collect_ms": 112.6,
-      "release_receive_status_ms": 91.8,
-      "disk_doctor_sandbox_ms": 1312.3
+      "quarantine_undo_ms": 8.38,
+      "client_health_collect_ms": 93.3,
+      "release_receive_status_ms": 81.0,
+      "disk_doctor_sandbox_ms": 1220.6
     }
   },
   "packages": [
@@ -59,7 +59,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 62,
-      "lines": 37138
+      "lines": 37184
     },
     {
       "name": "release-receiver",
