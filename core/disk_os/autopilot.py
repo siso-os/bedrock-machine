@@ -924,11 +924,25 @@ def prune_versioned_caches(
             "truncated": False,
         }
 
+    expanded_rules: list[dict[str, Any]] = []
+    for rule in policy.cache_keep_latest:
+        if not isinstance(rule, dict) or not isinstance(rule.get("root"), str) or not rule["root"].strip():
+            expanded_rules.append(rule)
+            continue
+        exp = os.path.normpath(os.path.expanduser(rule["root"].strip()))
+        if any(ch in exp for ch in "*?["):
+            for matched in sorted(glob.glob(exp)):
+                expanded_rules.append({**rule, "root": matched})
+        else:
+            expanded_rules.append({**rule, "root": exp})
+
     open_roots = tuple(
-        os.path.realpath(str(rule["root"])) + os.sep
-        for rule in policy.cache_keep_latest
-        if isinstance(rule, dict) and isinstance(rule.get("root"), str) and rule.get("skip_open", True)
-        and os.path.isdir(str(rule["root"])) and not os.path.islink(str(rule["root"]))
+        dict.fromkeys(
+            os.path.realpath(str(rule["root"])) + os.sep
+            for rule in expanded_rules
+            if isinstance(rule, dict) and isinstance(rule.get("root"), str) and rule.get("skip_open", True)
+            and os.path.isdir(str(rule["root"])) and not os.path.islink(str(rule["root"]))
+        )
     )
     need_live = bool(open_roots)
     if need_live:
@@ -939,7 +953,7 @@ def prune_versioned_caches(
     live_ts = time.monotonic()
     leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
 
-    for rule in policy.cache_keep_latest:
+    for rule in expanded_rules:
         if time.monotonic() > deadline:
             truncated = True
             break
@@ -2447,17 +2461,43 @@ URGENT_TMP_S = 1800.0  # between sweeps of temporary folders there, instead of a
 DIGEST_STAMP = "guard-last-digest"
 
 
+TMPFS_MEM_TRIGGER_PCT = 50.0
+MEM_AVAILABLE_PRESSURE_BYTES = 8 * 1024**3
+
+
 def _guard_tmpfs(
-    policy: Policy, store: LeaseStore, apply: bool, cooldown_min: float, healths: list[dict[str, Any]] | None = None
+    policy: Policy,
+    store: LeaseStore,
+    apply: bool,
+    cooldown_min: float,
+    healths: list[dict[str, Any]] | None = None,
+    mem_available_bytes: int | None = None,
 ) -> dict[str, Any] | None:
-    """INV-25: a tmpfs root at or above `tmp_pressure_pct` gets a tmp-only sweep with lowered gates, under its own
-    cooldown (independent of the disk-floor cooldown). Persistent roots are never pressure-swept."""
+    """INV-25: a tmpfs root at or above `tmp_pressure_pct` (or >=50% when host MemAvailable < 8 GiB) gets a
+    tmp-only sweep with lowered gates under its own cooldown (independent of the disk-floor cooldown). Persistent
+    roots are never pressure-swept."""
     if not policy.tmp_roots:
         return None
     healths = tmpfs_roots_health(policy) if healths is None else healths
     hot = [h for h in healths if h.get("used_pct") is not None and h["used_pct"] >= policy.tmp_pressure_pct]
+    trigger = "tmpfs-over-threshold" if hot else None
+    avail_mem: int | None = mem_available_bytes
+    if not hot:
+        warm = [h for h in healths if h.get("used_pct") is not None and h["used_pct"] >= TMPFS_MEM_TRIGGER_PCT]
+        if warm:
+            if avail_mem is None:
+                mem = collect_memory()
+                if mem.get("status") != "unavailable" and isinstance(mem.get("available_bytes"), (int, float)):
+                    avail_mem = int(mem["available_bytes"])
+            if avail_mem is not None and avail_mem < MEM_AVAILABLE_PRESSURE_BYTES:
+                hot = warm
+                trigger = "mem-available-low"
     out: dict[str, Any] = {"threshold_pct": policy.tmp_pressure_pct, "used_pct": max_used_pct(healths),
                            "hot": [h["path"] for h in hot]}
+    if trigger:
+        out["trigger"] = trigger
+    if avail_mem is not None:
+        out["mem_available_bytes"] = avail_mem
     if not hot:
         out["action"] = "none"
         return out

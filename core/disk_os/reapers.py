@@ -404,6 +404,7 @@ HEADLESS_BROWSER_MARKERS = (
     "Google Chrome.app/Contents/MacOS/Google Chrome",
     "Chromium.app/Contents/MacOS/Chromium",
     "/google-chrome",
+    "/google/chrome/chrome",
     "/chromium",
     "chrome-headless-shell",
 )
@@ -497,7 +498,13 @@ def _browser_has_cdp_client(pid: int) -> bool:
 def _is_disposable_browser_udir(udir: str, home_tmp: str) -> bool:
     if any(m in udir for m in PROTECTED_BROWSER_PATH_MARKERS):
         return False
-    if any(udir.startswith(r) for r in (*DISPOSABLE_BROWSER_TMP_ROOTS, home_tmp)):
+    agent_tmp = os.path.expanduser("~/.cache/agent-tmp/")
+    roots = [*DISPOSABLE_BROWSER_TMP_ROOTS, home_tmp, agent_tmp]
+    for r in (home_tmp, agent_tmp):
+        real_r = os.path.realpath(r.rstrip("/")) + "/"
+        if real_r not in roots:
+            roots.append(real_r)
+    if any(udir.startswith(r) for r in roots):
         return True
     if "/var/folders/" in udir and "/T/" in udir:
         tail = udir.split("/T/", 1)[1]
@@ -592,13 +599,19 @@ def detect_orphaned_headless_browsers(
             continue
         if not any(m in a for m in HEADLESS_BROWSER_MARKERS):
             continue
-        if not re.search(r"(?:^|\s)--headless(?:=\S+|\s|$)", a):
+        has_headless = bool(re.search(r"(?:^|\s)--headless(?:=\S+|\s|$)", a))
+        has_ephemeral_cdp = bool(re.search(r"(?:^|\s)--remote-debugging-port=0(?:\s|$)", a))
+        is_headless_shell = "chrome-headless-shell" in a
+        if not (has_headless or has_ephemeral_cdp):
             continue
         m_udir = re.search(r"--user-data-dir=(\S+)", a)
-        if not m_udir:
-            continue
-        udir = m_udir.group(1).strip("\"'")
-        if not _is_disposable_browser_udir(udir, home_tmp):
+        if m_udir:
+            udir = m_udir.group(1).strip("\"'")
+            if not _is_disposable_browser_udir(udir, home_tmp):
+                continue
+        elif is_headless_shell and has_headless:
+            udir = ""
+        else:
             continue
         candidates.append((p, udir))
 
