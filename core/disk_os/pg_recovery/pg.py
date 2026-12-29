@@ -132,10 +132,10 @@ def fast_copytree(src: Path, dst: Path) -> Path:
     if command is not None:
         try:
             done = subprocess.run([*command, str(src), str(dst)], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if done.returncode == 0:
                 return dst
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             pass
         if os.path.lexists(dst):
             shutil.rmtree(dst)

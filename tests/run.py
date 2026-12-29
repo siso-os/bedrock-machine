@@ -46,7 +46,8 @@ SPLIT_METHODS = frozenset({  # heavy classes with independent methods, split per
     "tests.test_v47_saves.Saves",
     "tests.test_v51_share.Share",
 })
-# Loaded once, before the first fork. Standard library only: a part must load our own code itself.
+# Loaded once, before the first fork. Standard library only: a part must load our own code itself. A forked part cannot
+# notice that our code forgot to import one of these; the fresh interpreters on macOS and --no-zygote do.
 PRELOAD = ("argparse", "base64", "concurrent.futures.thread", "contextlib", "ctypes", "dataclasses", "datetime", "fcntl",
            "glob", "hashlib", "http.server", "importlib.util", "io", "json", "logging", "platform", "plistlib", "random",
            "secrets", "shlex", "signal", "socket", "sqlite3", "stat", "tarfile", "tomllib", "unittest.mock",
@@ -386,7 +387,7 @@ class Part:
     """One running unit. It gets an empty home and cache, so units never leak compiled helpers or host settings."""
 
     def __init__(self, name: str, fork: bool, templates: str, others: list[Part]) -> None:
-        self.name, self.started, self.proc, self.pid = name, time.monotonic(), None, 0
+        self.name, self.started, self.proc, self.pid, self.code = name, time.monotonic(), None, 0, None
         # Not TemporaryDirectory: its exit handler would run in every fork and remove the homes of the others.
         # On a Mac the temporary folder can be a link.
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="home-"))
@@ -413,16 +414,18 @@ class Part:
     def poll(self) -> int | None:
         """The exit code once it ended, or 124 after the time limit."""
         if self.proc:
-            code = self.proc.poll()
+            self.code = self.proc.poll()
         else:
             pid, status = os.waitpid(self.pid, os.WNOHANG)
-            code = os.waitstatus_to_exitcode(status) if pid else None
-        if code is None and time.monotonic() - self.started > TIMEOUT_S:
+            self.code = os.waitstatus_to_exitcode(status) if pid else None
+        if self.code is None and time.monotonic() - self.started > TIMEOUT_S:
             self.kill()
-            return 124
-        return code
+            self.code = 124
+        return self.code
 
     def kill(self) -> None:
+        if self.code is not None:
+            return  # already reaped: the number may belong to another process by now
         if self.proc:
             self.proc.kill()
             self.proc.wait()
