@@ -1,5 +1,5 @@
 {
-  "schema": "siso.site-facts/1",
+  "schema": "siso.site-facts/2",
   "id": "bedrock-machine",
   "repository": "siso-os/bedrock-machine",
   "domain": "bedrock",
@@ -14,13 +14,17 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 982,
-    "testFiles": 77,
+    "tests": 994,
+    "testFiles": 80,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
     "plantedPostgresBugs": 14,
     "plantedBugs": 28,
-    "commands": 10,
+    "commands": 11,
+    "mcpServers": 1,
+    "systemdUnits": 2,
+    "rustCrates": 1,
+    "rustTests": 51,
     "runtimeDependencies": 0,
     "agentImportsInKernel": 0,
     "layerViolations": 0
@@ -38,28 +42,65 @@
       "ubuntu-latest",
       "macos-15-intel"
     ],
-    "total_tests": 982,
-    "shared_tests": 934,
+    "total_tests": 994,
+    "shared_tests": 946,
     "linux_only_tests": 23,
     "macos_only_tests": 25
   },
+  "native": {
+    "c_helpers": [
+      "core/native/siso_disk_native.c",
+      "core/native/siso_fs_helper.c"
+    ],
+    "rust_crates": [
+      {
+        "name": "siso-log-scrub",
+        "version": "0.1.0",
+        "manifest": "core/native/log-scrub/Cargo.toml",
+        "tests": 51,
+        "deny_unsafe": true
+      }
+    ]
+  },
+  "packaging": {
+    "pep621": true,
+    "name": "bedrock-machine",
+    "requires_python": ">=3.11",
+    "scripts": [
+      "siso-client-health",
+      "siso-disk",
+      "siso-disk-mcp",
+      "siso-pg-plan",
+      "siso-vm-admit"
+    ]
+  },
+  "schemas": {
+    "site_facts": "siso.site-facts/2",
+    "client_health": [
+      "siso.client-health/1",
+      "siso.client-health/2"
+    ],
+    "ecosystem": "siso.ecosystem/1",
+    "inspection": "siso.inspection/1",
+    "timings": "siso.bedrock-machine-timings/1"
+  },
   "timings": {
     "receipt_path": "docs/receipts/machine-timings.json",
-    "platform": "linux/aarch64",
+    "platform": "linux/x86_64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 7.78,
-      "client_health_collect_ms": 97.0,
-      "release_receive_status_ms": 87.9,
-      "disk_doctor_sandbox_ms": 1398.6
+      "quarantine_undo_ms": 1118.95,
+      "client_health_collect_ms": 267.7,
+      "release_receive_status_ms": 207.0,
+      "disk_doctor_sandbox_ms": 1548.7
     }
   },
   "packages": [
     {
       "name": "disk-os",
       "path": "core/disk_os",
-      "files": 63,
-      "lines": 37385
+      "files": 64,
+      "lines": 37995
     },
     {
       "name": "release-receiver",
@@ -89,7 +130,7 @@
       "name": "host-ops",
       "path": "ops",
       "files": 7,
-      "lines": 2505
+      "lines": 2743
     }
   ]
 }

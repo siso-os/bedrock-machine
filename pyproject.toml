@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bedrock-machine"
+dynamic = ["version"]
+description = "Fail-closed disk, memory, PostgreSQL recovery, and signed release kernel for Linux and macOS."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.urls]
+Homepage = "https://disk-os.sisolabs.space"
+Repository = "https://github.com/siso-os/bedrock-machine"
+
+[project.scripts]
+siso-disk = "disk_os.cli:main"
+siso-disk-mcp = "disk_os.disk_mcp:main"
+siso-client-health = "ops.client_health:main"
+siso-vm-admit = "ops.vm_admit:main"
+siso-pg-plan = "disk_os.pg_plan.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+packages = [
+    "disk_os",
+    "disk_os.erp_switch",
+    "disk_os.local_admission",
+    "disk_os.pg_plan",
+    "disk_os.pg_recovery",
+    "disk_os.release_receiver",
+    "ops",
+]
+
+[tool.setuptools.package-dir]
+disk_os = "core/disk_os"
+ops = "ops"
+
+[tool.setuptools.dynamic]
+version = { file = "VERSION" }

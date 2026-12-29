@@ -1,0 +1,17 @@
+[Unit]
+Description=Bedrock Machine estate worktree sweep (dry-run by default)
+ConditionPathExists=%h
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+Environment=SISO_DISK_BIN=%h/.local/bin/siso-disk
+Environment=SISO_WORKTREE_SWEEP_MODE=--dry-run
+Environment=SISO_WORKTREE_SWEEP_BUDGET=60
+EnvironmentFile=-%h/.config/siso-disk/worktree-sweep.env
+ExecStart=/bin/sh -ceu 'mode="${SISO_WORKTREE_SWEEP_MODE:---dry-run}"; bin="${SISO_DISK_BIN}"; if [ ! -x "$bin" ]; then bin="$(command -v siso-disk)"; fi; case "$mode" in --dry-run|"") exec "$bin" finished --budget "${SISO_WORKTREE_SWEEP_BUDGET:-60}" --json ;; --apply) exec "$bin" finished --apply --budget "${SISO_WORKTREE_SWEEP_BUDGET:-60}" --json ;; *) echo "invalid SISO_WORKTREE_SWEEP_MODE: $mode" >&2; exit 2 ;; esac'
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=180
+NoNewPrivileges=yes
+PrivateTmp=yes

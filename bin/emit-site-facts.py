@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -346,6 +347,55 @@ def _commands(root: Path) -> list[Path]:
     return sorted(p for p in (root / "bin").iterdir() if p.is_file() and p.suffix != ".py")
 
 
+def _rust_crates(root: Path) -> list[dict[str, Any]]:
+    crates: list[dict[str, Any]] = []
+    native_dir = root / "core/native"
+    if not native_dir.is_dir():
+        return crates
+    for manifest in sorted(native_dir.glob("*/Cargo.toml")):
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        pkg = data.get("package") or {}
+        lints = (data.get("lints") or {}).get("rust") or {}
+        rs_files = sorted(manifest.parent.rglob("*.rs"))
+        test_count = sum(len(re.findall(r"#\[test\]", p.read_text(encoding="utf-8"))) for p in rs_files)
+        crates.append(
+            {
+                "name": str(pkg.get("name", manifest.parent.name)),
+                "version": str(pkg.get("version", "0.0.0")),
+                "manifest": manifest.relative_to(root).as_posix(),
+                "tests": test_count,
+                "deny_unsafe": lints.get("unsafe_code") == "deny",
+            }
+        )
+    return crates
+
+
+def _systemd_units(root: Path) -> list[str]:
+    unit_dir = root / "ops/systemd"
+    if not unit_dir.is_dir():
+        return []
+    return sorted(
+        p.relative_to(root).as_posix()
+        for p in unit_dir.iterdir()
+        if p.is_file() and p.suffix in (".service", ".timer")
+    )
+
+
+def _packaging(root: Path) -> dict[str, Any]:
+    pyproject = root / "pyproject.toml"
+    if not pyproject.is_file():
+        return {"pep621": False, "scripts": []}
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    project = data.get("project") or {}
+    scripts = project.get("scripts") or {}
+    return {
+        "pep621": True,
+        "name": str(project.get("name", PROJECT)),
+        "requires_python": str(project.get("requires-python", ">=3.11")),
+        "scripts": sorted(scripts.keys()),
+    }
+
+
 def facts(root: Path, receipt: dict) -> dict[str, Any]:
     boundaries = _verify_kernel_boundaries(root)
     dependencies = _runtime_external_imports(root)
@@ -353,6 +403,10 @@ def facts(root: Path, receipt: dict) -> dict[str, Any]:
         raise ValueError(f"non-standard runtime imports: {dependencies}")
     parity = _test_parity(root)
     planted = _planted_counts(root)
+    commands = _commands(root)
+    rust_crates = _rust_crates(root)
+    systemd_units = _systemd_units(root)
+    packaging = _packaging(root)
     packages = []
     for name, folder, pattern in (
         ("disk-os", "core/disk_os", "*.py"),
@@ -367,8 +421,9 @@ def facts(root: Path, receipt: dict) -> dict[str, Any]:
 
     license_first = (root / "LICENSE").read_text(encoding="utf-8").splitlines()[0].strip()
     repo_license = "MIT" if license_first.startswith("MIT License") else license_first
+    c_helpers = sorted(p.relative_to(root).as_posix() for p in (root / "core/native").glob("*.c") if p.is_file())
     return {
-        "schema": "siso.site-facts/1",
+        "schema": "siso.site-facts/2",
         "id": PROJECT,
         "repository": REPOSITORY,
         "domain": DOMAIN,
@@ -386,7 +441,11 @@ def facts(root: Path, receipt: dict) -> dict[str, Any]:
             "tests": parity["total_tests"],
             "testFiles": parity["test_files"],
             **planted,
-            "commands": len(_commands(root)),
+            "commands": len(commands),
+            "mcpServers": sum(1 for p in commands if p.name.endswith("-mcp")),
+            "systemdUnits": len(systemd_units),
+            "rustCrates": len(rust_crates),
+            "rustTests": sum(int(c["tests"]) for c in rust_crates),
             "runtimeDependencies": len(dependencies),
             "agentImportsInKernel": boundaries["agent_imports_in_kernel"],
             "layerViolations": boundaries["layer_violations"],
@@ -399,6 +458,18 @@ def facts(root: Path, receipt: dict) -> dict[str, Any]:
             **boundaries,
         },
         "parity": {key: value for key, value in parity.items() if key != "test_files"},
+        "native": {
+            "c_helpers": c_helpers,
+            "rust_crates": rust_crates,
+        },
+        "packaging": packaging,
+        "schemas": {
+            "site_facts": "siso.site-facts/2",
+            "client_health": ["siso.client-health/1", "siso.client-health/2"],
+            "ecosystem": "siso.ecosystem/1",
+            "inspection": "siso.inspection/1",
+            "timings": TIMINGS_SCHEMA,
+        },
         "timings": {
             "receipt_path": TIMINGS_REL,
             "platform": receipt["platform"],
@@ -449,7 +520,15 @@ def _capabilities(root: Path) -> list[dict]:
     for module in (root / "core/disk_os").glob("*/cli.py"):
         if module.parent.name != "release_receiver":
             commands[module.parent.name] = module
-    return [dict(kind="hook" if name == "born" else "cli", id=name, owner=path.relative_to(root).parts[0],
+
+    def _kind(name: str) -> str:
+        if name == "born":
+            return "hook"
+        if name.endswith("-mcp"):
+            return "mcp"
+        return "cli"
+
+    return [dict(kind=_kind(name), id=name, owner=path.relative_to(root).parts[0],
                  mode="unknown", evidence=_ref(path.relative_to(root).as_posix()))
             for name, path in sorted(commands.items())]
 
@@ -459,6 +538,7 @@ def _checks(root: Path) -> list[dict]:
     checks = []
     for key, command in (("boundary", "python3 tests/run.py boundary"),
                          ("inspection", f"python3 -B {EMITTER} --check"),
+                         ("log-scrub", "cargo test --manifest-path core/native/log-scrub/Cargo.toml --offline --locked"),
                          ("tests", "python3 tests/run.py")):
         line = next((n for n, text in enumerate(lines, 1) if text.strip() == "run: " + command), None)
         if line is None:
