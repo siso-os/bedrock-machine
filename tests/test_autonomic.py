@@ -336,6 +336,193 @@ class SafeReaperInvariantsTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertTrue(dead_ci.exists(), "Must fail closed and refuse deletion without /proc")
 
+    def test_reaps_dead_ci_run_pg_shm_file_and_pnpm_store_and_enforces_safety(self) -> None:
+        for pat in ("ci-run-*", "PostgreSQL.*", ".pnpm-store"):
+            self.assertIn(pat, autonomic.DEFAULT_EPHEMERAL_PATTERNS)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            shm = base / "shm"
+            tmp = base / "tmp"
+            shm.mkdir()
+            tmp.mkdir()
+            proc = _make_fake_proc(base)
+
+            def _make_aged_file(parent: Path, name: str, *, age_sec: int, size_bytes: int = 2048) -> Path:
+                p = parent / name
+                p.write_bytes(b"s" * size_bytes)
+                old_m = NOW_TS - age_sec
+                os.utime(p, (old_m, old_m))
+                return p
+
+            # 1. Dead eligible entries -> MUST be reaped
+            dead_ci_run = _make_aged_dir(shm, "ci-run-dead12", age_sec=2400, size_bytes=2048)
+            dead_pg_shm = _make_aged_file(shm, "PostgreSQL.1234567890", age_sec=2400, size_bytes=4096)
+            dead_pnpm = _make_aged_dir(tmp, ".pnpm-store", age_sec=2400, size_bytes=8192)
+
+            # 2. Fresh entries -> skipped (too_young)
+            young_pg_shm = _make_aged_file(shm, "PostgreSQL.99999", age_sec=300)
+            young_ci_run = _make_aged_dir(shm, "ci-run-young", age_sec=300)
+
+            # 3. Wrong types -> refused
+            pg_wrong_dir = _make_aged_dir(shm, "PostgreSQL.notfile", age_sec=3600)
+            pnpm_wrong_file = _make_aged_file(shm, ".pnpm-store", age_sec=3600)
+
+            # 4. Symlinks -> refused, target intact
+            victim = _make_aged_file(base, "victim-shm", age_sec=9999)
+            sym_pg = shm / "PostgreSQL.symlink1"
+            os.symlink(victim, sym_pg)
+
+            # Dry-run previews exact action types without deleting
+            dry = reap_dead_ephemeral_dirs(
+                roots=(shm, tmp),
+                max_age_sec=1800,
+                now_ts=NOW_TS,
+                dry_run=True,
+                proc_root=proc,
+            )
+            dry_actions = {a["path"]: a["action"] for a in dry["actions"]}
+            self.assertEqual(dry_actions.get(str(dead_ci_run)), "reap_ephemeral_dir")
+            self.assertEqual(dry_actions.get(str(dead_pg_shm)), "reap_ephemeral_file")
+            self.assertEqual(dry_actions.get(str(dead_pnpm)), "reap_ephemeral_dir")
+            self.assertTrue(all(not a["applied"] for a in dry["actions"]))
+
+            # Apply reaps all 3 dead entries and holds everything else
+            res = reap_dead_ephemeral_dirs(
+                roots=(shm, tmp),
+                max_age_sec=1800,
+                now_ts=NOW_TS,
+                dry_run=False,
+                proc_root=proc,
+            )
+            self.assertTrue(res["ok"])
+            reaped = {a["path"]: a["action"] for a in res["actions"] if a["applied"]}
+            self.assertEqual(
+                reaped,
+                {
+                    str(dead_ci_run): "reap_ephemeral_dir",
+                    str(dead_pg_shm): "reap_ephemeral_file",
+                    str(dead_pnpm): "reap_ephemeral_dir",
+                },
+            )
+            self.assertFalse(dead_ci_run.exists())
+            self.assertFalse(dead_pg_shm.exists())
+            self.assertFalse(dead_pnpm.exists())
+            self.assertTrue(young_pg_shm.is_file())
+            self.assertTrue(young_ci_run.is_dir())
+            self.assertTrue(pg_wrong_dir.is_dir())
+            self.assertTrue(pnpm_wrong_file.is_file())
+            self.assertTrue(sym_pg.is_symlink())
+            self.assertTrue(victim.is_file())
+
+            skipped = {s["path"]: s["reason"] for s in res["skipped"]}
+            self.assertEqual(skipped[str(young_pg_shm)], "too_young")
+            self.assertEqual(skipped[str(young_ci_run)], "too_young")
+            self.assertEqual(skipped[str(pg_wrong_dir)], "not_regular_file")
+            self.assertEqual(skipped[str(pnpm_wrong_file)], "not_a_directory")
+            self.assertEqual(skipped[str(sym_pg)], "symlink_refused")
+
+    def test_pg_shm_held_by_fd_maps_and_live_postgres_pid_and_pnpm_by_cmdline(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            shm = base / "shm"
+            tmp = base / "tmp"
+            shm.mkdir()
+            tmp.mkdir()
+
+            pg_shm = shm / "PostgreSQL.42424242"
+            pg_shm.write_bytes(b"p" * 4096)
+            os.utime(pg_shm, (NOW_TS - 3600, NOW_TS - 3600))
+            pnpm = _make_aged_dir(tmp, ".pnpm-store", age_sec=1200, size_bytes=2048)  # 20m
+
+            # A. Critical window (600s) MUST still hold .pnpm-store < 1800s!
+            proc_empty = _make_fake_proc(base / "p-empty")
+            r_crit = reap_dead_ephemeral_dirs(
+                roots=(tmp,), max_age_sec=600, now_ts=NOW_TS, proc_root=proc_empty
+            )
+            self.assertTrue(pnpm.is_dir())
+            self.assertEqual(r_crit["skipped"][0]["reason"], "too_young")
+            self.assertEqual(r_crit["skipped"][0]["max_age_sec"], 1800)
+
+            # B. Live /proc/<pid>/cmdline reference holds aged .pnpm-store
+            os.utime(pnpm, (NOW_TS - 3600, NOW_TS - 3600))
+            os.utime(pnpm / "payload.bin", (NOW_TS - 3600, NOW_TS - 3600))
+            proc_cmd = _make_fake_proc(base / "p-cmd")
+            (proc_cmd / "30001").mkdir()
+            (proc_cmd / "30001" / "cmdline").write_bytes(
+                f"node\x00pnpm\x00--store-dir={pnpm}\x00install\x00".encode("utf-8")
+            )
+            r_cmd = reap_dead_ephemeral_dirs(
+                roots=(tmp,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_cmd
+            )
+            self.assertTrue(pnpm.is_dir())
+            self.assertEqual(r_cmd["skipped"][0]["reason"], "live_proc_reference")
+            self.assertEqual(r_cmd["skipped"][0]["detail"]["kind"], "cmdline")
+
+            # C. Live /proc/<pid>/fd holds PostgreSQL.* file
+            proc_fd = _make_fake_proc(base / "p-fd")
+            (proc_fd / "30002" / "fd").mkdir(parents=True)
+            os.symlink(str(pg_shm), proc_fd / "30002" / "fd" / "7")
+            r_fd = reap_dead_ephemeral_dirs(
+                roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_fd
+            )
+            self.assertTrue(pg_shm.is_file())
+            self.assertEqual(r_fd["skipped"][0]["reason"], "live_proc_reference")
+
+            # D. Live /proc/<pid>/maps (with (deleted) suffix) holds PostgreSQL.* file
+            proc_maps = _make_fake_proc(base / "p-maps")
+            (proc_maps / "30003").mkdir()
+            (proc_maps / "30003" / "maps").write_text(
+                f"7f000000-7f001000 rw-s 00000000 00:1a 99 {pg_shm} (deleted)\n",
+                encoding="utf-8",
+            )
+            r_maps = reap_dead_ephemeral_dirs(
+                roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_maps
+            )
+            self.assertTrue(pg_shm.is_file())
+            self.assertEqual(r_maps["skipped"][0]["reason"], "live_proc_reference")
+
+            # E. Live postgres PID via comm holds PostgreSQL.* file even with 0 fd/maps refs
+            proc_pg_comm = _make_fake_proc(base / "p-pg-comm")
+            (proc_pg_comm / "30004").mkdir()
+            (proc_pg_comm / "30004" / "comm").write_text("postgres\n", encoding="utf-8")
+            r_pg_comm = reap_dead_ephemeral_dirs(
+                roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_pg_comm
+            )
+            self.assertTrue(pg_shm.is_file())
+            self.assertEqual(r_pg_comm["skipped"][0]["reason"], "live_postgres_pid")
+
+            # F. Live postgres PID via cmdline argv[0] holds PostgreSQL.* file
+            proc_pg_cmd = _make_fake_proc(base / "p-pg-cmd")
+            (proc_pg_cmd / "30005").mkdir()
+            (proc_pg_cmd / "30005" / "comm").write_text("wrapper\n", encoding="utf-8")
+            (proc_pg_cmd / "30005" / "cmdline").write_bytes(
+                b"/usr/lib/postgresql/16/bin/postgres\x00-D\x00/var/lib/pg\x00"
+            )
+            r_pg_cmd = reap_dead_ephemeral_dirs(
+                roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_pg_cmd
+            )
+            self.assertTrue(pg_shm.is_file())
+            self.assertEqual(r_pg_cmd["skipped"][0]["reason"], "live_postgres_pid")
+
+            # G. PermissionError reading comm fails closed
+            real_read_text = Path.read_text
+
+            def _deny_comm(self_p: Path, *args: object, **kwargs: object) -> str:
+                if self_p.name == "comm" and self_p.parent.name == "30006":
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_read_text(self_p, *args, **kwargs)  # type: ignore[arg-type]
+
+            proc_perm = _make_fake_proc(base / "p-perm")
+            (proc_perm / "30006").mkdir()
+            (proc_perm / "30006" / "comm").write_text("other\n", encoding="utf-8")
+            with mock.patch.object(Path, "read_text", _deny_comm):
+                r_perm = reap_dead_ephemeral_dirs(
+                    roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, proc_root=proc_perm
+                )
+            self.assertTrue(pg_shm.is_file())
+            self.assertEqual(r_perm["skipped"][0]["reason"], "comm_permission_denied")
+
     def test_critical_pressure_uses_600s_reap_window(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

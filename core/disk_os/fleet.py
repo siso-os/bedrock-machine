@@ -219,8 +219,11 @@ def _common_tmp_classes(uid: int) -> dict[str, list[str]]:
             "os-ci-",
             "agency-os-pg16-",
             "ci-trace-",
+            "ci-run-",
+            "PostgreSQL.",
+            ".pnpm-store",
         ],
-        "fixture": ["tmp.", "audit-", "vitest-", "playwright-", "bwrap-", "ci-run-"],
+        "fixture": ["tmp.", "audit-", "vitest-", "playwright-", "bwrap-"],
     }
 
 

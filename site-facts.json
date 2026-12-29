@@ -14,8 +14,8 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 1137,
-    "testFiles": 88,
+    "tests": 1151,
+    "testFiles": 89,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
     "plantedPostgresBugs": 14,
@@ -42,8 +42,8 @@
       "ubuntu-latest",
       "macos-15-intel"
     ],
-    "total_tests": 1137,
-    "shared_tests": 1089,
+    "total_tests": 1151,
+    "shared_tests": 1103,
     "linux_only_tests": 23,
     "macos_only_tests": 25
   },
@@ -92,10 +92,10 @@
     "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 11.33,
-      "client_health_collect_ms": 92.3,
-      "release_receive_status_ms": 98.5,
-      "disk_doctor_sandbox_ms": 1826.4
+      "quarantine_undo_ms": 20.04,
+      "client_health_collect_ms": 97.0,
+      "release_receive_status_ms": 91.9,
+      "disk_doctor_sandbox_ms": 1767.1
     }
   },
   "packages": [
@@ -103,7 +103,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 70,
-      "lines": 48088
+      "lines": 48319
     },
     {
       "name": "release-receiver",
@@ -115,7 +115,7 @@
       "name": "pg-recovery",
       "path": "core/disk_os/pg_recovery",
       "files": 7,
-      "lines": 591
+      "lines": 641
     },
     {
       "name": "erp-switch",

@@ -5,10 +5,12 @@ library only) designed to run every 2 minutes on Linux and macOS hosts with
 zero external runtime dependencies:
 
 1. RAM, swap, and tmpfs pressure sensor + safe fail-closed ephemeral reaper
-   for dead ``os-ci-*``, ``agency-os-pg16-*``, and ``ci-trace-*`` directories
-   in ``/dev/shm`` and ``/tmp`` (verifying zero live ``/proc/*/fd|cwd|maps``
-   references, no live ``postmaster.pid`` with ``EPERM`` treated as alive, and
-   strict no-symlink traversal).
+   for dead ``os-ci-*``, ``agency-os-pg16-*``, ``ci-trace-*``, ``ci-run-*``,
+   ``.pnpm-store`` directories and orphaned ``PostgreSQL.*`` regular shm files
+   in ``/dev/shm`` and ``/tmp`` (verifying zero live
+   ``/proc/*/fd|cwd|maps|cmdline`` references, no live ``postmaster.pid`` with
+   ``EPERM`` treated as alive, no live ``postgres`` PID for ``PostgreSQL.*``,
+   and strict no-symlink traversal).
 2. OOMd / kernel OOM service-kill sensor parsing ``journalctl`` / ``dmesg``
    lines with service name, timestamp, and memory peak so kills are never
    silent.
@@ -65,7 +67,13 @@ DEFAULT_EPHEMERAL_PATTERNS: Tuple[str, ...] = (
     "os-ci-*",
     "agency-os-pg16-*",
     "ci-trace-*",
+    "ci-run-*",
+    "PostgreSQL.*",
+    ".pnpm-store",
 )
+_POSTGRES_SHM_PREFIX = "PostgreSQL."
+_PNPM_STORE_NAME = ".pnpm-store"
+_ABS_PATH_RE = re.compile(r"(/[^ \t\r\n\"'`,;|&()<>:=]*)")
 DEFAULT_REAP_ROOTS: Tuple[str, ...] = ("/dev/shm", "/tmp")
 DEFAULT_CRITICAL_SERVICES: Tuple[str, ...] = (
     "siso-hosts-runner",
@@ -569,7 +577,7 @@ def evaluate_ram_swap_tmpfs(
                     f"/dev/shm critically full: {mem_facts.shm_used_mib:.1f} MiB used "
                     f"(>= {thresholds.shm_crit_mib:.1f} MiB critical threshold)."
                 ),
-                actionable_fix="Run siso-autonomic --live --heal to reap dead os-ci-*/agency-os-pg16-*/ci-trace-* tmpfs dirs.",
+                actionable_fix="Run siso-autonomic --live --heal to reap dead os-ci-*/agency-os-pg16-*/ci-trace-*/ci-run-*/PostgreSQL.*/.pnpm-store tmpfs entries.",
                 detail={"shm_used_mib": mem_facts.shm_used_mib, "shm_used_bytes": mem_facts.shm_used_bytes},
             )
         )
@@ -677,7 +685,69 @@ def collect_proc_references(
         except OSError:
             pass
 
+        # 4. /proc/<pid>/cmdline
+        cmdline_file = pid_dir / "cmdline"
+        try:
+            raw_cmd = cmdline_file.read_bytes()
+            if raw_cmd:
+                for arg in raw_cmd[:65536].decode("utf-8", errors="replace").split("\x00"):
+                    if not arg:
+                        continue
+                    for m in _ABS_PATH_RE.finditer(arg):
+                        cand = _strip_deleted_suffix(m.group(1)).rstrip("/")
+                        if len(cand) > 1:
+                            refs.append((pid, "cmdline", cand))
+        except OSError:
+            pass
+
     return refs, None
+
+
+def _detect_live_postgres(proc_root: Union[str, Path] = "/proc") -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Fail-closed check for any live ``postgres``/``postmaster`` process in ``proc_root``."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return True, {"reason": "proc_unavailable_fail_closed", "proc_root": str(root)}
+    self_pid = str(os.getpid())
+    try:
+        entries = list(os.scandir(root))
+    except OSError as exc:
+        return True, {"reason": "proc_list_error", "error": str(exc)}
+    for entry in entries:
+        if not entry.name.isdigit() or entry.name == self_pid:
+            continue
+        pid_dir = Path(entry.path)
+        comm_file = pid_dir / "comm"
+        try:
+            comm = comm_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+            if comm in ("postgres", "postmaster") or comm.startswith("postgres"):
+                return True, {"reason": "live_postgres_pid", "pid": int(entry.name), "comm": comm}
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            return True, {"reason": "comm_permission_denied", "pid": int(entry.name), "error": str(exc)}
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            return True, {"reason": "comm_read_error", "pid": int(entry.name), "error": str(exc)}
+
+        cmdline_file = pid_dir / "cmdline"
+        try:
+            raw_cmd = cmdline_file.read_bytes()
+            if raw_cmd:
+                argv0 = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip().lower()
+                base = os.path.basename(argv0)
+                if base in ("postgres", "postmaster") or base.startswith("postgres:"):
+                    return True, {"reason": "live_postgres_pid", "pid": int(entry.name), "argv0": argv0[:120]}
+        except FileNotFoundError:
+            continue
+        except PermissionError as exc:
+            return True, {"reason": "cmdline_permission_denied", "pid": int(entry.name), "error": str(exc)}
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            continue
+    return False, None
 
 
 def _strip_deleted_suffix(path_str: str) -> str:
@@ -784,14 +854,16 @@ def reap_dead_ephemeral_dirs(
     pid_alive_fn: Callable[[int], bool] = pid_is_alive,
     require_same_uid: bool = True,
 ) -> Dict[str, Any]:
-    """Safely reap orphaned ephemeral directories fail-closed.
+    """Safely reap orphaned ephemeral directories and ``PostgreSQL.*`` shm regular files fail-closed.
 
     Refuses to delete any candidate that:
     - is a symlink (or fails ``lstat`` verification),
-    - is newer than ``max_age_sec``,
+    - has unexpected file type (``PostgreSQL.*`` must be a regular file; all others must be directories),
+    - is newer than ``max_age_sec`` (``.pnpm-store`` is always strictly >= 1800s / 30m),
     - belongs to another UID when running non-root,
     - contains a live, unreadable, or symlinked ``postmaster.pid`` (``EPERM`` treated as alive),
-    - has any live ``/proc/*/fd``, ``/proc/*/cwd``, or ``/proc/*/maps`` reference,
+    - is a ``PostgreSQL.*`` file while any live ``postgres``/``postmaster`` PID exists,
+    - has any live ``/proc/*/fd``, ``/proc/*/cwd``, ``/proc/*/maps``, or ``/proc/*/cmdline`` reference,
     - or when ``proc_root`` is unavailable/unreadable (fail-closed).
     """
     now = time.time() if now_ts is None else float(now_ts)
@@ -814,6 +886,7 @@ def reap_dead_ephemeral_dirs(
         }
 
     my_euid = os.geteuid() if hasattr(os, "geteuid") else 0
+    pg_live_cache: Optional[Tuple[bool, Optional[Dict[str, Any]]]] = None
 
     for root_raw in roots:
         root_str = str(root_raw)
@@ -831,61 +904,88 @@ def reap_dead_ephemeral_dirs(
                 continue
 
             cand_path = Path(entry.path)
+            is_pg_shm_file = entry.name.startswith(_POSTGRES_SHM_PREFIX)
+            is_pnpm_store = entry.name == _PNPM_STORE_NAME
             try:
                 st = os.lstat(cand_path)
             except OSError as exc:
                 skipped.append({"path": str(cand_path), "reason": "lstat_error", "detail": str(exc)})
                 continue
 
-            # 1. Never follow symlinks
+            # 1. Never follow symlinks; enforce exact file type per class
             if stat.S_ISLNK(st.st_mode):
                 skipped.append({"path": str(cand_path), "reason": "symlink_refused"})
                 continue
-            if not stat.S_ISDIR(st.st_mode):
+            if is_pg_shm_file:
+                if not stat.S_ISREG(st.st_mode):
+                    skipped.append({"path": str(cand_path), "reason": "not_regular_file"})
+                    continue
+            elif not stat.S_ISDIR(st.st_mode):
                 skipped.append({"path": str(cand_path), "reason": "not_a_directory"})
                 continue
 
-            # 2. Fail closed on foreign-owned directories when non-root
+            # 2. Fail closed on foreign-owned entries when non-root
             if require_same_uid and my_euid != 0 and st.st_uid != my_euid:
                 skipped.append({"path": str(cand_path), "reason": "foreign_uid_fail_closed", "uid": st.st_uid})
                 continue
 
-            # 3. Age guard (checks dir + non-symlink descendants)
-            try:
-                newest_mtime, size_bytes = _dir_latest_mtime_and_bytes(cand_path)
-            except OSError as exc:
-                skipped.append({"path": str(cand_path), "reason": "walk_error", "detail": str(exc)})
-                continue
+            # 3. Age guard (.pnpm-store strictly >= 30m even under critical pressure)
+            if is_pg_shm_file:
+                newest_mtime = float(st.st_mtime)
+                size_bytes = int(st.st_size)
+            else:
+                try:
+                    newest_mtime, size_bytes = _dir_latest_mtime_and_bytes(cand_path)
+                except OSError as exc:
+                    skipped.append({"path": str(cand_path), "reason": "walk_error", "detail": str(exc)})
+                    continue
+            eff_entry_max_age = max(int(max_age_sec), 1800) if is_pnpm_store else int(max_age_sec)
             age_sec = max(0.0, now - newest_mtime)
-            if age_sec < float(max_age_sec):
+            if age_sec < float(eff_entry_max_age):
                 skipped.append(
                     {
                         "path": str(cand_path),
                         "reason": "too_young",
                         "age_sec": round(age_sec, 1),
-                        "max_age_sec": max_age_sec,
+                        "max_age_sec": eff_entry_max_age,
                     }
                 )
                 continue
 
-            # 4. Live postmaster.pid guard
-            pm_live, pm_detail = _check_postmaster_pid_in_dir(cand_path, pid_alive_fn=pid_alive_fn)
-            if pm_live:
-                skipped.append({"path": str(cand_path), "reason": (pm_detail or {}).get("reason", "live_postmaster_pid"), "detail": pm_detail})
-                continue
+            # 4. Live postgres PID / postmaster.pid guard
+            if is_pg_shm_file:
+                if pg_live_cache is None:
+                    pg_live_cache = _detect_live_postgres(proc_root)
+                pg_live, pg_detail = pg_live_cache
+                if pg_live:
+                    skipped.append(
+                        {
+                            "path": str(cand_path),
+                            "reason": (pg_detail or {}).get("reason", "live_postgres_pid"),
+                            "detail": pg_detail,
+                        }
+                    )
+                    continue
+            else:
+                pm_live, pm_detail = _check_postmaster_pid_in_dir(cand_path, pid_alive_fn=pid_alive_fn)
+                if pm_live:
+                    skipped.append({"path": str(cand_path), "reason": (pm_detail or {}).get("reason", "live_postmaster_pid"), "detail": pm_detail})
+                    continue
 
-            # 5. Live /proc/*/fd|cwd|maps guard
+            # 5. Live /proc/*/fd|cwd|maps|cmdline guard
             real_path = os.path.realpath(cand_path)
             ref_hit = _find_live_proc_reference(str(cand_path), real_path, refs)
             if ref_hit is not None:
                 skipped.append({"path": str(cand_path), "reason": "live_proc_reference", "detail": ref_hit})
                 continue
 
+            action_name = "reap_ephemeral_file" if is_pg_shm_file else "reap_ephemeral_dir"
+
             # 6. Safe deletion (or dry-run preview)
             if dry_run:
                 actions.append(
                     {
-                        "action": "reap_ephemeral_dir",
+                        "action": action_name,
                         "path": str(cand_path),
                         "root": root_str,
                         "reclaimed_bytes": size_bytes,
@@ -902,26 +1002,57 @@ def reap_dead_ephemeral_dirs(
             except OSError as exc:
                 skipped.append({"path": str(cand_path), "reason": "reverify_lstat_failed", "detail": str(exc)})
                 continue
+            type_ok = stat.S_ISREG(st_again.st_mode) if is_pg_shm_file else stat.S_ISDIR(st_again.st_mode)
             if (
                 stat.S_ISLNK(st_again.st_mode)
-                or not stat.S_ISDIR(st_again.st_mode)
+                or not type_ok
                 or st_again.st_ino != st.st_ino
                 or st_again.st_dev != st.st_dev
             ):
                 skipped.append({"path": str(cand_path), "reason": "toctou_inode_changed"})
                 continue
 
-            try:
-                shutil.rmtree(cand_path)
-            except OSError as exc:
-                skipped.append({"path": str(cand_path), "reason": "rmtree_failed", "detail": str(exc)})
-                continue
+            if is_pg_shm_file:
+                pg_live_now, pg_detail_now = _detect_live_postgres(proc_root)
+                if pg_live_now:
+                    skipped.append(
+                        {
+                            "path": str(cand_path),
+                            "reason": (pg_detail_now or {}).get("reason", "live_postgres_pid"),
+                            "detail": pg_detail_now,
+                        }
+                    )
+                    continue
+                try:
+                    pfd = os.open(root_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        now_st = os.lstat(entry.name, dir_fd=pfd)
+                        if (
+                            stat.S_ISLNK(now_st.st_mode)
+                            or not stat.S_ISREG(now_st.st_mode)
+                            or now_st.st_ino != st.st_ino
+                            or now_st.st_dev != st.st_dev
+                        ):
+                            skipped.append({"path": str(cand_path), "reason": "toctou_inode_changed"})
+                            continue
+                        os.unlink(entry.name, dir_fd=pfd)
+                    finally:
+                        os.close(pfd)
+                except OSError as exc:
+                    skipped.append({"path": str(cand_path), "reason": "unlink_failed", "detail": str(exc)})
+                    continue
+            else:
+                try:
+                    shutil.rmtree(cand_path)
+                except OSError as exc:
+                    skipped.append({"path": str(cand_path), "reason": "rmtree_failed", "detail": str(exc)})
+                    continue
 
             reclaimed_bytes += size_bytes
             reclaimed_by_root[root_str] = reclaimed_by_root.get(root_str, 0) + size_bytes
             actions.append(
                 {
-                    "action": "reap_ephemeral_dir",
+                    "action": action_name,
                     "path": str(cand_path),
                     "root": root_str,
                     "reclaimed_bytes": size_bytes,

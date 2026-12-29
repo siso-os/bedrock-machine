@@ -61,8 +61,10 @@ SKIP_GLOBS = (
 CHROMIUM_GLOB = "org.chromium.*"
 AGE_GATES_H = {"cache": 12.0, "spool": 4.0, "fixture": 4.0, "ephemeral_harness": 0.5, "temp": 24.0}
 PRESSURE_GATES_H = {"cache": 1.0, "spool": 2.0, "fixture": 2.0, "ephemeral_harness": 0.25, "temp": 24.0}
-# Built-in tmpfs RAM-leak prefixes (30m ephemeral_harness age gate, fail-closed on live processes/PIDs/symlinks).
-TMPFS_RAM_LEAK_PREFIXES = ("os-ci-", "agency-os-pg16-", "ci-trace-")
+# Built-in tmpfs RAM-leak prefixes & exact names (30m ephemeral_harness age gate, fail-closed on live processes/PIDs/symlinks).
+TMPFS_RAM_LEAK_PREFIXES = ("os-ci-", "agency-os-pg16-", "ci-trace-", "ci-run-", "PostgreSQL.")
+TMPFS_RAM_LEAK_EXACT = (".pnpm-store",)
+_POSTGRES_SHM_PREFIX = "PostgreSQL."
 PERSISTENT_GATE_H = 72.0
 # A disk below its floor: a persistent root waits as long as a system one does otherwise, and there a day becomes 6 hours.
 SHORT_GATES_H = {**AGE_GATES_H, "cache": 4.0, "temp": 6.0}
@@ -440,6 +442,66 @@ def _live_browser_running() -> bool:
     return False
 
 
+def _live_postgres_running(proc_root: str = "/proc") -> bool:
+    """Fail-closed check for any live `postgres`/`postmaster` PID via `<proc_root>/[0-9]*/{comm,cmdline}`."""
+    if os.path.isdir(proc_root):
+        self_pid = str(os.getpid())
+        try:
+            entries = list(os.scandir(proc_root))
+        except OSError:
+            return True
+        for entry in entries:
+            if not entry.name.isdigit() or entry.name == self_pid:
+                continue
+            pid_dir = entry.path
+            comm_path = os.path.join(pid_dir, "comm")
+            try:
+                with open(comm_path, "r", encoding="utf-8", errors="ignore") as fh:
+                    comm = fh.read().strip().lower()
+                if comm in ("postgres", "postmaster") or comm.startswith("postgres"):
+                    return True
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                return True
+            except OSError:
+                return True
+
+            cmdline_path = os.path.join(pid_dir, "cmdline")
+            try:
+                with open(cmdline_path, "rb") as fh:
+                    raw = fh.read(4096)
+                if raw:
+                    argv0 = raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip().lower()
+                    base = os.path.basename(argv0)
+                    if base in ("postgres", "postmaster") or base.startswith("postgres:"):
+                        return True
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                return True
+            except OSError:
+                continue
+        return False
+    if proc_root == "/proc" and platform.system() == "Darwin":
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-x", "postgres"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+            if proc.returncode == 1:
+                return False
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return True
+    return True
+
+
 def _random_suffix(rest: str) -> bool:
     token = re.split(r"[-.]", rest)[-1] if rest else ""
     return (
@@ -516,8 +578,14 @@ def classify_entry(name: str, policy: Policy) -> str | None:
         if fnmatch.fnmatchcase(name, pat):
             return "spool"
     for prefix in policy.tmp_class_patterns("ephemeral_harness"):
+        if prefix in TMPFS_RAM_LEAK_EXACT:
+            if name == prefix:
+                return "ephemeral_harness"
+            continue
         if name.startswith(prefix) and len(name) > len(prefix) and _random_suffix(name[len(prefix):]):
             return "ephemeral_harness"
+    if name in TMPFS_RAM_LEAK_EXACT:
+        return "ephemeral_harness"
     for prefix in TMPFS_RAM_LEAK_PREFIXES:
         if name.startswith(prefix) and len(name) > len(prefix):
             return "ephemeral_harness"
@@ -929,6 +997,7 @@ def sweep_tmp(
     short: bool = False,
     budget_s: float | None = None,
     live_paths: tuple[set[str], bool] | None = None,
+    proc_root: str = "/proc",
 ) -> dict[str, Any]:
     """One INV-25 pass over `tmp_roots`. `pressure=True` lowers the gates and skips persistent roots. `short` is a disk
     below its floor: shorter waits everywhere, and large folders with chosen names go from the system's temp root too.
@@ -951,6 +1020,7 @@ def sweep_tmp(
         browser = _LAST_NATIVE_BROWSER
     live_idx = _PathIndex(live, ignore_ancestors=root_ancestors)
     live_ts = time.monotonic()
+    postgres_running: bool | None = None
     services_idx: _PathIndex | None = None
     leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
     leased_idx: _PathIndex | None = _PathIndex(leased) if leased is not None else None
@@ -1070,8 +1140,18 @@ def sweep_tmp(
                 if not target_real.startswith(root_prefix):
                     _hold(path, "symlink-outside-root", 0)
                     continue
-            if (now - st.st_mtime) / 3600.0 < gates[cls]:
-                _hold(path, f"age-gate:{cls}<{gates[cls]:g}h")
+                if name.startswith(_POSTGRES_SHM_PREFIX) or name in TMPFS_RAM_LEAK_EXACT or name.startswith(TMPFS_RAM_LEAK_PREFIXES):
+                    _hold(path, "symlink-refused", 0)
+                    continue
+            if name.startswith(_POSTGRES_SHM_PREFIX) and not stat_mod.S_ISREG(st.st_mode):
+                _hold(path, "not-regular-file", 0)
+                continue
+            if name in TMPFS_RAM_LEAK_EXACT and not stat_mod.S_ISDIR(st.st_mode):
+                _hold(path, "not-a-directory", 0)
+                continue
+            gate_h = max(gates[cls], 0.5) if name in TMPFS_RAM_LEAK_EXACT else gates[cls]
+            if (now - st.st_mtime) / 3600.0 < gate_h:
+                _hold(path, f"age-gate:{cls}<{gate_h:g}h")
                 continue
             if not live_ok:
                 _hold(path, "live-probe-unavailable")
@@ -1079,6 +1159,12 @@ def sweep_tmp(
             if _hit(path, live_idx):
                 _hold(path, "live-process")
                 continue
+            if name.startswith(_POSTGRES_SHM_PREFIX):
+                if postgres_running is None:
+                    postgres_running = _live_postgres_running(proc_root)
+                if postgres_running:
+                    _hold(path, "live-postgres")
+                    continue
             if store is not None and (leased_idx is None or leased_idx.matches(path)) and store.active_owners_for_path(path):
                 _hold(path, "active-lease")
                 continue
@@ -1198,8 +1284,9 @@ def sweep_tmp(
                     _hold(path, insp["hold"], insp["bytes"] if insp["bytes"] > 0 else None)
                     continue
             age_h = (now - insp["newest"]) / 3600.0
-            if age_h < gates[cls]:
-                _hold(path, f"age-gate:{cls}<{gates[cls]:g}h", insp["bytes"])
+            gate_h = max(gates[cls], 0.5) if name in TMPFS_RAM_LEAK_EXACT else gates[cls]
+            if age_h < gate_h:
+                _hold(path, f"age-gate:{cls}<{gate_h:g}h", insp["bytes"])
                 continue
             if cls == NAMED and insp["bytes"] < NAMED_FROM:
                 _hold(path, "unknown-class", insp["bytes"])
@@ -1358,6 +1445,9 @@ def sweep_tmp(
                 if _hit(path, live_idx):
                     _hold(path, "live-process", insp["bytes"])
                     continue
+                if name.startswith(_POSTGRES_SHM_PREFIX) and _live_postgres_running(proc_root):
+                    _hold(path, "live-postgres", insp["bytes"])
+                    continue
                 try:
                     if stat_mod.S_ISDIR(st.st_mode):
                         safe_rmdir_beneath(real_root, name, st.st_dev, st.st_ino)
@@ -1365,7 +1455,12 @@ def sweep_tmp(
                         rfd = os.open(real_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
                         try:
                             now_st = os.lstat(name, dir_fd=rfd)
-                            if now_st.st_dev != st.st_dev or now_st.st_ino != st.st_ino:
+                            if (
+                                now_st.st_dev != st.st_dev
+                                or now_st.st_ino != st.st_ino
+                                or stat_mod.S_ISLNK(now_st.st_mode)
+                                or (name.startswith(_POSTGRES_SHM_PREFIX) and not stat_mod.S_ISREG(now_st.st_mode))
+                            ):
                                 raise FsOpError("inode changed before tmp unlink (TOCTOU)", 4)
                             os.unlink(name, dir_fd=rfd)
                         finally:
