@@ -34,11 +34,41 @@ jobs:
         with:
           python-version: '3.13'
 
+      - name: Resolve Linux package cache key
+        id: linux-meta
+        run: |
+          os_id="$(awk -F= '/^(ID|VERSION_ID)=/{gsub(/"/, "", $2); v[$1]=$2} END{printf "%s-%s\n", v["ID"], v["VERSION_ID"]}' /etc/os-release)"
+          test -n "$os_id"
+          echo "os_id=${os_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Linux package archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-debs-ffmpeg-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-meta.outputs.os_id }}-v1
+
       - name: Ensure FFmpeg with libwebp_anim is available
         run: |
+          deb_cache="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$deb_cache"
           if ! command -v ffmpeg >/dev/null 2>&1; then
+            shopt -s nullglob
+            for f in "$deb_cache"/*.deb; do
+              if [ -f "$f" ] && [ ! -L "$f" ]; then
+                sudo install -m 0644 "$f" /var/cache/apt/archives/
+              fi
+            done
             sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              -o APT::Keep-Downloaded-Packages=true \
+              ffmpeg
+            rm -f "$deb_cache"/*.deb
+            for f in /var/cache/apt/archives/*.deb; do
+              if [ -f "$f" ] && [ ! -L "$f" ]; then
+                cp -f "$f" "$deb_cache"/
+              fi
+            done
+            shopt -u nullglob
           fi
           ffmpeg -version | head -n 2
           grep -q "libwebp_anim" < <(ffmpeg -hide_banner -encoders)
