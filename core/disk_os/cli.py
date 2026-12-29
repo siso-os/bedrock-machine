@@ -1940,6 +1940,12 @@ def main(argv: list[str] | None = None) -> int:
                     continue
             if not policy.tmp_roots:
                 hints.append("No tmp_roots in policy: nothing is swept. Add them (see install-agent template).")
+            elif (
+                platform.system() == "Linux"
+                and os.path.isdir("/dev/shm")
+                and os.path.realpath("/dev/shm") not in {os.path.realpath(r) for r in policy.tmp_roots}
+            ):
+                hints.append("Linux /dev/shm is not in tmp_roots; add /dev/shm to sweep tmpfs RAM leaks.")
         elif args.command == "lease":
             store = _lazy("LeaseStore")(state_db)
             if args.lease_cmd == "acquire":

@@ -1177,6 +1177,9 @@ def default_tmp_classes(uid: int) -> dict[str, list[str]]:
         "ephemeral_harness": [
             "playwright_chromiumdev_profile-",
             "puppeteer_dev_chrome_profile-",
+            "os-ci-",
+            "agency-os-pg16-",
+            "ci-trace-",
         ],
         "fixture": [
             "tmp.",
