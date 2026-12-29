@@ -292,15 +292,14 @@ def _self_proc_maps_paths(prefixes: tuple[str, ...]) -> set[str]:
     return found
 
 
-def _proc_cmdline_paths(prefixes: tuple[str, ...]) -> set[str]:
-    """Paths under `prefixes` referenced in any other live process's /proc/<pid>/cmdline."""
+def _proc_cmdline_paths(prefixes: tuple[str, ...], proc_root: str = "/proc") -> set[str]:
+    """Paths under `prefixes` referenced in any other live process's `<proc_root>/<pid>/cmdline`."""
     found: set[str] = set()
-    if not prefixes or not os.path.isdir("/proc"):
+    if not prefixes or not os.path.isdir(proc_root):
         return found
     self_pid = str(os.getpid())
-    for cmdline in glob.glob("/proc/[0-9]*/cmdline"):
-        parts = cmdline.split("/")
-        if len(parts) < 4 or parts[2] == self_pid:
+    for cmdline in glob.glob(os.path.join(proc_root, "[0-9]*", "cmdline")):
+        if os.path.basename(os.path.dirname(cmdline)) == self_pid:
             continue
         try:
             with open(cmdline, "rb") as fh:

@@ -56,11 +56,14 @@ class TmpfsRamLeakReaperTests(unittest.TestCase):
         _write(os.path.join(os_ci, "scratch.bin"), b"x" * 2048)
         _write(os.path.join(pg16, "postmaster.pid"), b"99999999\n")
         _write(os.path.join(pg16, "test.db"), b"d" * 2048)
-        sock_path = os.path.join(pg16, ".s.PGSQL.5432")
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        prev_cwd = os.getcwd()
         try:
-            s.bind(sock_path)
+            # Bind a relative socket name so macOS sun_path (104-byte limit) never overflows.
+            os.chdir(pg16)
+            s.bind(".s.PGSQL.5432")
         finally:
+            os.chdir(prev_cwd)
             s.close()
         _write(os.path.join(ci_trace, "trace.zip"), b"z" * 2048)
 
@@ -143,22 +146,15 @@ class TmpfsRamLeakReaperTests(unittest.TestCase):
         _write(os.path.join(cmd_dir, "trace.log"), b"trace")
         _age_dir(cmd_dir, 3600.0)
 
-        fake_proc_root = os.path.join(self.base, "fakeproc", "987654")
+        fake_proc_base = os.path.join(self.base, "fakeproc")
+        fake_proc_root = os.path.join(fake_proc_base, "987654")
         os.makedirs(fake_proc_root, exist_ok=True)
-        fake_cmdline = _write(
+        _write(
             os.path.join(fake_proc_root, "cmdline"),
             f"python3\x00worker.py\x00--trace-dir={cmd_dir}\x00".encode(),
         )
 
-        real_glob = tmpwatch.glob.glob
-
-        def _fake_glob(pattern: str) -> list[str]:
-            if pattern == "/proc/[0-9]*/cmdline":
-                return [fake_cmdline]
-            return real_glob(pattern)
-
-        with mock.patch("disk_os.tmpwatch.glob.glob", side_effect=_fake_glob):
-            found = tmpwatch._proc_cmdline_paths((self.shm_root + os.sep,))
+        found = tmpwatch._proc_cmdline_paths((self.shm_root + os.sep,), proc_root=fake_proc_base)
         self.assertIn(cmd_dir, found)
 
         pol = self._minimal_legacy_policy()

@@ -90,10 +90,10 @@
     "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 21.6,
-      "client_health_collect_ms": 314.4,
-      "release_receive_status_ms": 317.1,
-      "disk_doctor_sandbox_ms": 2217.9
+      "quarantine_undo_ms": 10.92,
+      "client_health_collect_ms": 129.1,
+      "release_receive_status_ms": 76.8,
+      "disk_doctor_sandbox_ms": 1384.3
     }
   },
   "packages": [
@@ -101,7 +101,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 68,
-      "lines": 44251
+      "lines": 44250
     },
     {
       "name": "release-receiver",
