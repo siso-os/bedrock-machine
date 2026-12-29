@@ -213,7 +213,13 @@ def _common_tmp_classes(uid: int) -> dict[str, list[str]]:
             "index-sites-*",
         ],
         "spool": ["*.log", "quiet-pass-*.log", "sh-thd-*", "*-web-spool", "*-spool"],
-        "ephemeral_harness": ["playwright_chromiumdev_profile-", "puppeteer_dev_chrome_profile-"],
+        "ephemeral_harness": [
+            "playwright_chromiumdev_profile-",
+            "puppeteer_dev_chrome_profile-",
+            "os-ci-",
+            "agency-os-pg16-",
+            "ci-trace-",
+        ],
         "fixture": ["tmp.", "audit-", "vitest-", "playwright-", "bwrap-", "ci-run-"],
     }
 
