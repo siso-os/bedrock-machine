@@ -151,7 +151,7 @@ class PlatformTests(Local):
         self.assertEqual(VERSION, fleet_plane.VERSION)
         self.assertRegex(m["source_commit"], "^[a-f0-9]{40}$")
         self.assertEqual(release.manifest(), m)
-        for component in ("bin", "core"):
+        for component in ("bin", "core", "ops"):
             shutil.copytree(release.ROOT / component, self.root / component)
         (self.root / "release.json").write_text(json.dumps(m))
         self.assertEqual(release.manifest(self.root), m)

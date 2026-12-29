@@ -29,6 +29,7 @@ Repository = "https://github.com/siso-os/bedrock-machine"
 siso-disk = "disk_os.cli:main"
 siso-disk-mcp = "disk_os.disk_mcp:main"
 siso-client-health = "ops.client_health:main"
+siso-machine-doctor = "ops.machine_doctor:main"
 siso-vm-admit = "ops.vm_admit:main"
 siso-pg-plan = "disk_os.pg_plan.cli:main"
 

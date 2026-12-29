@@ -17,9 +17,11 @@ from disk_os.release_receiver.errors import Refused
 from disk_os.restore_drill import (
     IN_PROGRESS_RECEIPT,
     MAX_SUN_PATH_BYTES,
+    SQLITE_DRILL_SCHEMA,
     choose_socket_dir,
     count_user_tables,
     run_restore_drill,
+    run_sqlite_rollback_drill,
     sun_path_length,
 )
 from tests.pg_fixture import primary
@@ -190,6 +192,109 @@ class RestoreDrillLiveTests(unittest.TestCase):
             self.assertEqual(list(work_parent.iterdir()), [])
             if sock_parent.exists():
                 self.assertEqual(list(sock_parent.iterdir()), [])
+
+
+class SqliteRollbackDrillTests(unittest.TestCase):
+    def test_sqlite_rollback_drill_passes_with_full_parity_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_parent = root / "work"
+            work_parent.mkdir()
+            receipt_path = root / "sqlite-drill-receipt.json"
+
+            result = run_sqlite_rollback_drill(
+                row_count=48,
+                receipt_path=receipt_path,
+                work_parent=work_parent,
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["schema"], SQLITE_DRILL_SCHEMA)
+            self.assertEqual(result["mode"], "sqlite_rollback")
+            self.assertGreaterEqual(result["duration_ms"], 0.0)
+            self.assertTrue(result["planted_corruption_refused"])
+            self.assertTrue(result["broken_migration_refused"])
+            self.assertTrue(result["bitflip_corruption_refused"])
+            self.assertTrue(result["rollback_verified"])
+            self.assertEqual(result["integrity_check"], "ok")
+            self.assertEqual(result["row_count"], 48)
+            self.assertTrue(result["sha256_match"])
+            self.assertEqual(result["baseline_sha256"], result["restored_sha256"])
+            self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8")), result)
+            self.assertEqual(list(work_parent.iterdir()), [])
+
+    def test_sqlite_rollback_drill_deterministic_conservation_hash(self) -> None:
+        first = run_sqlite_rollback_drill(row_count=32)
+        second = run_sqlite_rollback_drill(row_count=32)
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["ok"])
+        self.assertEqual(first["baseline_sha256"], second["baseline_sha256"])
+        self.assertEqual(first["amount_sum"], second["amount_sum"])
+        self.assertEqual(first["row_count"], 32)
+
+    def test_sqlite_rollback_drill_fails_closed_on_planted_post_rollback_tamper(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_parent = root / "work_tamper"
+            work_parent.mkdir()
+            receipt_path = root / "tamper-receipt.json"
+
+            def tamper(stage: str, db_path: Path) -> None:
+                if stage == "after_atomic_rollback":
+                    conn = sqlite3.connect(str(db_path))
+                    try:
+                        conn.execute("UPDATE ledger_entries SET delta_cents = delta_cents + 1 WHERE id = 1")
+                        conn.commit()
+                    finally:
+                        conn.close()
+
+            result = run_sqlite_rollback_drill(
+                row_count=20,
+                receipt_path=receipt_path,
+                work_parent=work_parent,
+                _fault_hook=tamper,
+            )
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["why"], "post_rollback_verification_failed")
+            self.assertEqual(result["stage"], "post_rollback_conservation")
+            self.assertFalse(result["rollback_verified"])
+            self.assertFalse(result["sha256_match"])
+            self.assertEqual(json.loads(receipt_path.read_text(encoding="utf-8"))["ok"], False)
+            self.assertEqual(list(work_parent.iterdir()), [])
+
+    def test_sqlite_rollback_drill_direct_script_cli_json_and_nonzero_on_invalid(self) -> None:
+        import subprocess
+
+        script = ROOT / "core" / "disk_os" / "restore_drill.py"
+        ok_proc = subprocess.run(
+            [sys.executable, "-B", str(script), "--json", "--rows", "24"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr or ok_proc.stdout)
+        payload = json.loads(ok_proc.stdout)
+        self.assertEqual(payload["schema"], "siso.restore-drill/1")
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["planted_corruption_refused"])
+        self.assertTrue(payload["rollback_verified"])
+        self.assertTrue(payload["sha256_match"])
+        self.assertEqual(payload["row_count"], 24)
+
+        bad_proc = subprocess.run(
+            [sys.executable, "-B", str(script), "--json", "--rows", "0"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        bad_payload = json.loads(bad_proc.stdout)
+        self.assertFalse(bad_payload["ok"])
+        self.assertEqual(bad_payload["why"], "invalid_row_count")
 
 
 if __name__ == "__main__":
