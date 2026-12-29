@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic estate worktree sweep timer
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=6h
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

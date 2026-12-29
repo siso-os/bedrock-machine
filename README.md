@@ -73,13 +73,13 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **982** tests across **77** files (**934** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated Python test suite (Linux + macOS CI parity) | **994** tests across **80** files (**946** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Native helpers & Rust workspace crates | **1** Rust crate ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), **51** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![deny(unsafe_code)]` | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
-| Shipped surface & kernel boundary fence | **10** `bin/` commands + **4** core module CLIs (**14** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Shipped surface & kernel boundary fence | **11** `bin/` commands + **4** core module CLIs (**15** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
 | Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **3** pinned upstream sources | Zero-drift Bedrock **v3.43.2** (`0994ba8267f9`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
-| Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`7.78 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+| Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`1118.95 ms` quarantine undo on `linux/x86_64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 <!-- frontdoor-counts:end -->
 
 > **Honest boundary & aims:** Power-cut resilience is proven by injecting `CutDisk` faults at every disk write and verifying `recover` restores or halts safely; it has not yet been tested by pulling physical AC power on live hardware. Published sandbox timings reflect the [recorded receipt platform](docs/receipts/machine-timings.json) and vary by host hardware. The goal is deterministic, zero-dependency host safety across Linux and macOS client boxes; `bedrock-machine.sisolabs.space` and `siso-os/agency-os` remain upcoming.
@@ -105,10 +105,10 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 <!-- frontdoor-counts:start:architecture -->
 | Folder | Role | Allowed Dependencies |
 |---|---|---|
-| [`core/`](core/disk_os) | **100** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **1** Rust crate (`core/native`) | None (Python stdlib / Rust `std` only) |
+| [`core/`](core/disk_os) | **101** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **1** Rust crate (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | **7** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
-| [`bin/`](bin) | **10** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **982** Python tests across **77** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`bin/`](bin) | **11** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
+| [`tests/`](tests) | **994** Python tests across **80** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 <!-- frontdoor-counts:end:architecture -->

@@ -184,10 +184,19 @@ class SiteFacts(unittest.TestCase):
         self.assertEqual(native, facts)
         self.assertNotIn("commit", facts)
         self.assertNotIn("generated_at", facts)
-        self.assertEqual(facts["schema"], "siso.site-facts/1")
+        self.assertEqual(facts["schema"], "siso.site-facts/2")
         counts = facts["counts"]
         self.assertGreaterEqual(counts["tests"], 783)
         self.assertEqual(counts["tests"], facts["parity"]["total_tests"])
+        self.assertGreaterEqual(counts["mcpServers"], 1)
+        self.assertGreaterEqual(counts["systemdUnits"], 2)
+        self.assertEqual(counts["rustCrates"], 1)
+        self.assertGreater(counts["rustTests"], 0)
+        self.assertEqual(facts["schemas"]["site_facts"], "siso.site-facts/2")
+        self.assertIn("siso.client-health/2", facts["schemas"]["client_health"])
+        self.assertTrue(facts["packaging"]["pep621"])
+        self.assertTrue({"siso-disk", "siso-disk-mcp", "siso-client-health", "siso-vm-admit", "siso-pg-plan"}
+                        <= set(facts["packaging"]["scripts"]))
         self.assertEqual((counts["runtimeDependencies"], counts["agentImportsInKernel"], counts["layerViolations"]),
                          (0, 0, 0))
         self.assertEqual(facts["parity"]["ci_os_matrix"], ["ubuntu-latest", "macos-15-intel"])
