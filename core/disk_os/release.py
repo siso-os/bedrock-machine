@@ -29,7 +29,9 @@ _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
 PUBLIC_FILES = (
-    "bin/born", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-release-receive", "bin/siso-vault-serve",
+    "bin/born", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-machine-doctor",
+    "bin/siso-release-receive", "bin/siso-vault-serve",
+    "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
     *(f"core/disk_os/pg_plan/{name}.py" for name in _PG_PLAN),
