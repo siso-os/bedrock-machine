@@ -67,8 +67,12 @@ jobs:
         run: gitleaks git --redact --no-banner .
       - name: Layers, no coding agent, nothing private
         run: python3 tests/run.py boundary
-      - name: Check inspection, boot page and timing inputs byte for byte
+      - name: Check inspection, boot page and timing inputs byte for byte (release/*)
+        if: ${{ startsWith(github.head_ref, 'release/') }}
         run: python3 -B bin/emit-site-facts.py --check
+      - name: Render the inspection and check the committed outputs agree (every other change)
+        if: ${{ !startsWith(github.head_ref, 'release/') }}
+        run: python3 -B bin/emit-site-facts.py --check-tree
   log-scrub:
     runs-on: ubuntu-latest
     timeout-minutes: 10
