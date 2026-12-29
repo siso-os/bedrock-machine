@@ -10,16 +10,18 @@
 
 <h1 align="center">Bedrock Machine</h1>
 
-<p align="center"><strong>Cut the power mid-migration. Your server still boots clean, never double-sends, and undoes any cleanup in 10 ms.</strong></p>
+<p align="center"><strong>Cut the power mid-migration. Your server still boots clean, never double-sends, and undoes any cleanup in milliseconds.</strong></p>
 
 <p align="center">
-  Fail-closed disk, memory, and Ed25519-signed release kernel for Linux and macOS — Python 3.11+ standard library only, zero runtime dependencies, zero coding-agent code.
+  The deterministic, sandboxed machine kernel and 3-clock execution layer underneath <a href="https://github.com/siso-os/siso-ecosystem">Bedrock</a> — fail-closed disk &amp; memory guards, PostgreSQL recovery proofs, and Ed25519-signed release delivery for Linux and macOS. Python 3.11+ standard library only, zero runtime dependencies, zero coding-agent code.
 </p>
 
 <p align="center">
   <a href="https://disk-os.sisolabs.space"><strong>Disk OS Site</strong></a> ·
+  <a href="#why-bedrock-machine-exists">Why It Exists</a> ·
   <a href="#10-second-proof">10-Second Proof</a> ·
-  <a href="#measured-proof">Measured Proof</a> ·
+  <a href="#what-is-inside-and-proven">Measured Proof</a> ·
+  <a href="#what-it-beats">What It Beats</a> ·
   <a href="docs/RELEASE-RECEIVER.md">Release Receiver</a> ·
   <a href="https://www.sisolabs.space">SISO Labs</a>
 </p>
@@ -32,16 +34,25 @@
 
 ---
 
+## Why Bedrock Machine Exists
+
+Bedrock splits safety into two kernels: [`siso-ecosystem`](https://github.com/siso-os/siso-ecosystem) proves code before it leaves engineering, and **Bedrock Machine** keeps the target machine alive, clean, and recoverable after code ships.
+
+Most production outages on client boxes come from the same four unguarded edges: disks filling up until cleanup scripts delete live state, SSH-pushed deploys crashing mid-migration, backups that were never restored against real PostgreSQL tools, and unpinned CI checks that silently drift. Bedrock Machine replaces ad-hoc host scripts with a fail-closed kernel that runs on Linux and macOS without a coding agent or third-party runtime packages, verified under Bedrock's 3-clock contract (`edit`, `pr`, `trunk`) in [`bedrock-ci.json`](bedrock-ci.json).
+
+---
+
 ## 10-Second Proof
 
 Requires `git` and Python 3.11+ — nothing to `pip install`. Every command below is read-only:
 
 ```bash
 git clone https://github.com/siso-os/bedrock-machine.git && cd bedrock-machine
-bin/siso-disk pressure                 # disk, RAM, swap, CPU & VM sparse-disk pressure
-bin/siso-release-receive --help        # Ed25519-signed atomic release receiver & crash recover
-bin/siso-client-health --collect       # 5 whole-number host metrics (no names, paths, or logs)
-python3 bin/emit-site-facts.py --check # verify live repo counts against site-facts.json
+bin/siso-disk pressure                      # disk, RAM, swap, CPU & VM sparse-disk pressure
+bin/siso-release-receive --help             # Ed25519-signed atomic release receiver & crash recover
+bin/siso-client-health --collect            # 5 whole-number host metrics (no names, paths, or logs)
+python3 -B bin/emit-site-facts.py --check   # verify live repo counts against site-facts.json & ECOSYSTEM.json
+node .github/frontdoor-counts.mjs --check   # verify README live counts and zero dead relative links
 ```
 
 For PostgreSQL hosts, see the [production box policy and switch admission requirements](docs/POSTGRESQL.md#production-box-policy).
@@ -55,19 +66,35 @@ bin/siso-disk install-agent --profile linux-vps
 
 ---
 
-## Measured Proof
+## What Is Inside and Proven
 
-Every count below is emitted directly from this checkout by [`bin/emit-site-facts.py`](bin/emit-site-facts.py) and enforced on every push in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`](.github/frontdoor-counts.mjs) (`--write` / `--check`) and cross-verified by [`bin/emit-site-facts.py`](bin/emit-site-facts.py) on every push in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-| Guarantee / Check | Measured Result | Contract / Bar | Machine-Readable Receipt |
+<!-- frontdoor-counts:start -->
+| Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated test suite (Linux + macOS CI parity) | **954** tests across **75** files (**906** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
-| Planted safety-bug proof (`test_planted_bugs.py`) | **11 / 11** planted release-receiver bugs + **3 / 3** client-enroll sequence bugs + **14 / 14** PostgreSQL faults caught | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
-| Runtime dependencies & kernel boundary fence | **0** external runtime deps · **0** coding-agent refs in `core/`, `ops/`, `bin/` · **0** layer violations | Python 3.11+ stdlib only; `layers.json` holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Automated Python test suite (Linux + macOS CI parity) | **964** tests across **76** files (**916** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Native helpers & Rust workspace crates | **1** Rust crate ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), **51** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![deny(unsafe_code)]` | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
+| Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| Shipped surface & kernel boundary fence | **10** `bin/` commands + **4** core module CLIs (**14** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **3** pinned upstream sources | Zero-drift Bedrock **v3.43.0** (`ad465b4251ff`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
-| Sandbox timings (disposable tempdir, no host edits) | Atomic quarantine undo, health collection, release status and disk diagnosis on the [recorded platform](docs/receipts/machine-timings.json) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+| Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`11.92 ms` quarantine undo on `linux/x86_64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+<!-- frontdoor-counts:end -->
 
-> **Honest boundary:** Power-cut resilience is proven by injecting `CutDisk` faults at every disk write and verifying `recover` restores or halts safely. It has not yet been tested by pulling physical AC power on live hardware.
+> **Honest boundary & aims:** Power-cut resilience is proven by injecting `CutDisk` faults at every disk write and verifying `recover` restores or halts safely; it has not yet been tested by pulling physical AC power on live hardware. Published sandbox timings reflect the [recorded receipt platform](docs/receipts/machine-timings.json) and vary by host hardware. The goal is deterministic, zero-dependency host safety across Linux and macOS client boxes; `bedrock-machine.sisolabs.space` and `siso-os/agency-os` remain upcoming.
+
+---
+
+## What It Beats
+
+| Failure Mode | Typical Host Script / Pipeline | Bedrock Machine (Proven Property) | Evidence |
+|---|---|---|---|
+| **Disk cleanup under pressure** | Blind `rm -rf` cron jobs with no undo and no check for open DBs or dirty repos | Fail-closed L0–L4 policy (`--apply` required), open-file/lease/dirty-worktree guards, and 24h atomic quarantine with measured millisecond `undo` | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
+| **Mid-deploy crash or bad rollback** | Inbound SSH push scripts that migrate in place, risk overwriting post-flip writes, or replay old releases | Pull-only Ed25519-signed receiver (key rotation/revocation, monotonic sequence burn), migrate-a-copy + atomic flip, and `OUTBOUND_PAUSED.json` halt on ambiguity | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) · [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| **Untested PostgreSQL backups & switches** | Nightly `pg_dump` files never restored until an incident, with no writer fence during cutover | Real `pg_restore` and physical WAL replay proofs on disposable clusters, plus code-only switch supervision with a fenced writer epoch | [`docs/POSTGRESQL.md`](docs/POSTGRESQL.md) · [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| **Unbounded log redaction pipes** | Regex wrappers that buffer multi-GB single lines until OOM or mangle non-UTF-8 bytes | Optional zero-dep Rust [`siso-log-scrub`](core/native/log-scrub/Cargo.toml) (`#![deny(unsafe_code)]`) capped at 64 KiB/line with byte-for-byte non-secret passthrough | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
+| **Silent doc, pin, or boundary drift** | Hand-edited README numbers, dead links, and unpinned CI actions that rot silently | Deterministic [`emit-site-facts.py`](bin/emit-site-facts.py), [`frontdoor-counts.mjs`](.github/frontdoor-counts.mjs), [`check-pin-drift.mjs`](.github/check-pin-drift.mjs), and [`test_boundary.py`](tests/test_boundary.py) failing non-zero on drift | [`wiring-gate.config.json`](wiring-gate.config.json) · [`ECOSYSTEM.json`](ECOSYSTEM.json) |
 
 ---
 
@@ -75,14 +102,16 @@ Every count below is emitted directly from this checkout by [`bin/emit-site-fact
 
 Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_boundary.py`](tests/test_boundary.py):
 
+<!-- frontdoor-counts:start:architecture -->
 | Folder | Role | Allowed Dependencies |
 |---|---|---|
-| [`core/`](core/disk_os) | Disk/memory engine (`core/disk_os`), Ed25519 release receiver (`core/disk_os/release_receiver`), optional C11 & Rust helpers (`core/native`) | None (Python stdlib / Rust `std` only) |
-| [`ops/`](ops) | Single-purpose host tools (`client_enroll.py`, `client_health.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
-| [`bin/`](bin) | **9** CLI entrypoints + deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **954** tests, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), planted-bug proof | `core/`, `ops/`, `bin/` |
-| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
+| [`core/`](core/disk_os) | **100** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **1** Rust crate (`core/native`) | None (Python stdlib / Rust `std` only) |
+| [`ops/`](ops) | **7** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
+| [`bin/`](bin) | **10** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
+| [`tests/`](tests) | **964** Python tests across **76** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
+<!-- frontdoor-counts:end:architecture -->
 
 ### Commands
 
@@ -96,7 +125,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
 | `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
 
-### Schedule foreground jobs
+### Schedule Foreground Jobs
 
 Use the same private state directory and budgets (whole CPU cores and MiB) for every caller on a host.
 
@@ -149,21 +178,24 @@ some-service 2>&1 | core/native/log-scrub/target/release/siso-log-scrub
 
 ## Run the Tests
 
-For the [Bedrock CI contract](bedrock-ci.json), check out [Bedrock v3.43.0](https://github.com/siso-os/siso-ecosystem/tree/v3.43.0) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the six repository folders.
+<!-- frontdoor-counts:start:bedrock-pin -->
+For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.43.0](https://github.com/siso-os/siso-ecosystem/tree/v3.43.0) (`ad465b4251ff`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
+<!-- frontdoor-counts:end:bedrock-pin -->
 
 ```bash
 NODE_COMPILE_CACHE="$HOME/.cache/bedrock-node" node ../bedrock/bin/siso-ci.ts run --clock pr
 ```
 
-The `edit` clock checks boundaries. The `pr` and `trunk` clocks also check the two workflow pins and engine checkout, then verify that each downgrade fails.
+The `edit` clock checks boundaries. The `pr` and `trunk` clocks also check the workflow pins and engine checkout, then verify that each downgrade fails.
 
 ```bash
-python3 tests/run.py                   # full parallel suite (a skip fails the run)
-python3 bin/emit-site-facts.py --check # verify zero drift on site-facts.json
-gitleaks dir .                         # secret scan
+python3 -B tests/run.py                     # full parallel suite (a skip fails the run)
+python3 -B bin/emit-site-facts.py --check   # verify zero drift on site-facts.json, ECOSYSTEM.json & AGENTS.md
+node .github/frontdoor-counts.mjs --check   # verify README live counts & relative links (--write to refresh)
+gitleaks git --redact --no-banner .         # secret scan
 ```
 
-Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler and PostgreSQL 16 or newer. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler, Node.js for the front-door and pin gates, and PostgreSQL 16 or newer. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 
@@ -171,4 +203,4 @@ Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/git
 
 Licensed under the [MIT License](LICENSE). **SISO®** and **SISO Labs®** names and marks remain trademarks of SISO Labs ([TRADEMARK.md](TRADEMARK.md)). Origin commits and licenses for every imported file are pinned in [`SOURCES.json`](SOURCES.json).
 
-[Disk OS Site](https://disk-os.sisolabs.space) · `bedrock-machine.sisolabs.space` *(upcoming)* · [SISO Labs](https://www.sisolabs.space) · [site-facts.json](site-facts.json) · [ARCHITECTURE.md](docs/ARCHITECTURE.md)
+[Disk OS Site](https://disk-os.sisolabs.space) · `bedrock-machine.sisolabs.space` *(upcoming)* · [SISO Labs](https://www.sisolabs.space) · [site-facts.json](site-facts.json) · [ECOSYSTEM.json](ECOSYSTEM.json) · [ARCHITECTURE.md](docs/ARCHITECTURE.md)
