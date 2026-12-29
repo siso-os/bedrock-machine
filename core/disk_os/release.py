@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 _MODULES = """
 __init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset cow_invariants
 dedupe disk_mcp doctor_fix dup_repos ephemeral expiry_inventory fingerprint finished fleet fleet_plane fs_ops gate holders
-house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
+house hud kernels leases move_guard mutator native_fast optimize_audit packs patch_and_edge policy production_box
 pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces sre_guards sre_live_collect telemetry
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
@@ -30,7 +30,7 @@ _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
 PUBLIC_FILES = (
     "bin/born", "bin/siso-alert-doctor", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-machine-doctor",
-    "bin/siso-release-receive", "bin/siso-vault-serve",
+    "bin/siso-patch-edge", "bin/siso-release-receive", "bin/siso-vault-serve",
     "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
