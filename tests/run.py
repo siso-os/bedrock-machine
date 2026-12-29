@@ -4,19 +4,31 @@
   python3 tests/run.py              every file
   python3 tests/run.py receiver     only files whose name contains a word
   python3 tests/run.py --shard 1/3  one balanced shard of the suite (or TEST_SHARD=1/3)
+  python3 tests/run.py --no-zygote  a fresh interpreter for every part (or SISO_PY_ZYGOTE=0)
   TEST_JOBS=2 python3 tests/run.py
+
+On Linux a part runs in a fork of this process, which has the standard library loaded and nothing of ours. Parts that
+use PostgreSQL still get a fresh interpreter. Apple's frameworks may crash in a fork that never execs, so on a Mac the
+forks are off unless SISO_PY_ZYGOTE=1.
 """
 from __future__ import annotations
 
 import ast
-import concurrent.futures
+import atexit
+import gc
+import importlib
 import os
 import pathlib
 import re
+import shutil
+import site
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
+import types
 
 TESTS = pathlib.Path(__file__).resolve().parent
 ROOT = TESTS.parent
@@ -34,6 +46,12 @@ SPLIT_METHODS = frozenset({  # heavy classes with independent methods, split per
     "tests.test_v47_saves.Saves",
     "tests.test_v51_share.Share",
 })
+# Loaded once, before the first fork. Standard library only: a part must load our own code itself. A forked part cannot
+# notice that our code forgot to import one of these; the fresh interpreters on macOS and --no-zygote do.
+PRELOAD = ("argparse", "base64", "concurrent.futures.thread", "contextlib", "ctypes", "dataclasses", "datetime", "fcntl",
+           "glob", "hashlib", "http.server", "importlib.util", "io", "json", "logging", "platform", "plistlib", "random",
+           "secrets", "shlex", "signal", "socket", "sqlite3", "stat", "tarfile", "tomllib", "unittest.mock",
+           "urllib.request", "uuid", "zipfile")
 DEFAULT_WEIGHT = 2.2
 LINUX_DEFAULT_WEIGHT = 1.2
 
@@ -272,15 +290,19 @@ def select_shard(work: list[str], index: int, total: int) -> list[str]:
     return buckets[index - 1]
 
 
-def parse_args(argv: list[str]) -> tuple[list[str], tuple[int, int] | None, bool]:
+def parse_args(argv: list[str]) -> tuple[list[str], tuple[int, int] | None, bool, bool]:
     words: list[str] = []
     shard_spec: str | None = None
     list_only = False
+    wanted = os.environ.get("SISO_PY_ZYGOTE", "").strip()
+    zygote = hasattr(os, "fork") and (wanted != "0" if sys.platform == "linux" else wanted == "1")
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--list":
             list_only = True
+        elif arg == "--no-zygote":
+            zygote = False
         elif arg == "--shard":
             if i + 1 >= len(argv):
                 raise ValueError("--shard requires a K/N argument")
@@ -297,31 +319,158 @@ def parse_args(argv: list[str]) -> tuple[list[str], tuple[int, int] | None, bool
         env_spec = os.environ.get("TEST_SHARD", "").strip()
         if env_spec:
             shard_spec = env_spec
-    return words, (parse_shard(shard_spec) if shard_spec is not None else None), list_only
+    return words, (parse_shard(shard_spec) if shard_spec is not None else None), list_only, zygote
 
 
-def run_unit(name: str) -> dict:
-    """The test gets an empty home and cache, so units never leak compiled helpers or host settings."""
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="home-") as home, tempfile.TemporaryFile("w+") as log:
-        home = os.path.realpath(home)  # on a Mac the temporary folder can be a link
-        cache = os.path.join(home, ".cache")
+def can_fork(unit: str) -> bool:
+    """PostgreSQL parts keep a fresh interpreter: they own servers and sockets that outlive a careless exit."""
+    return "pg_fixture" not in (TESTS / f"{unit.split('.')[1]}.py").read_text()
+
+
+def preload() -> None:
+    for name in PRELOAD:
+        importlib.import_module(name)
+    gc.collect()
+    gc.freeze()  # a collection in a child would otherwise write to, and so copy, every shared page
+
+
+def _child(name: str, env: dict[str, str], log) -> None:
+    """Become what `python -m unittest name` would be in a fresh interpreter. Never returns."""
+    code = 1
+    try:
+        os.dup2(log.fileno(), 1)
+        os.dup2(log.fileno(), 2)
+        sys.stdout = sys.__stdout__ = open(1, "w", closefd=False)
+        sys.stderr = sys.__stderr__ = open(2, "w", buffering=1, errors="backslashreplace", closefd=False)
+        ours = {str(TESTS), site.getusersitepackages(), *os.environ.get("PYTHONPATH", "").split(os.pathsep)}
+        os.environ.clear()
+        os.environ.update(env)
+        time.tzset()
+        os.chdir(ROOT)
+        sys.path[:] = [str(ROOT), str(ROOT / "core"), str(ROOT), *(p for p in sys.path if p not in ours)]
+        sys.dont_write_bytecode = True
+        sys.modules["__main__"] = types.ModuleType("__main__")
+        import unittest
+        try:
+            unittest.main(module=None, argv=["python -m unittest", name])
+            code = 0
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        # What a normal exit does: wait for threads, then run exit handlers. multiprocessing ends its forks this way.
+        threading._shutdown()
+        atexit._run_exitfuncs()
+    except BaseException:
+        traceback.print_exc()
+        code = code or 1
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(code & 0xFF)
+
+
+def _remove(folder: str) -> None:
+    def again(_func, path, exc) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        os.chmod(os.path.dirname(path), 0o700)
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, 0o700)
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    shutil.rmtree(folder, onexc=again)
+
+
+class Part:
+    """One running unit. It gets an empty home and cache, so units never leak compiled helpers or host settings."""
+
+    def __init__(self, name: str, fork: bool, templates: str, others: list[Part]) -> None:
+        self.name, self.started, self.proc, self.pid, self.code = name, time.monotonic(), None, 0, None
+        # Not TemporaryDirectory: its exit handler would run in every fork and remove the homes of the others.
+        # On a Mac the temporary folder can be a link.
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="home-"))
+        self.log = tempfile.TemporaryFile("w+")
+        cache = os.path.join(self.home, ".cache")
         os.mkdir(cache)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SISO_", "XDG_"))}
-        env.update(TZ="UTC", PYTHONDONTWRITEBYTECODE="1", HOME=home, XDG_CACHE_HOME=cache,
-                   PYTHONPATH=os.pathsep.join((str(ROOT / "core"), str(ROOT))))
-        try:
-            code = subprocess.run([sys.executable, "-m", "unittest", name], cwd=ROOT, env=env, stdout=log,
-                                  stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
-        except subprocess.TimeoutExpired:
-            code = 124
-        log.seek(0)
-        text = log.read()
+        env.update(TZ="UTC", PYTHONDONTWRITEBYTECODE="1", HOME=self.home, XDG_CACHE_HOME=cache,
+                   PYTHONPATH=os.pathsep.join((str(ROOT / "core"), str(ROOT))), BEDROCK_TEST_PG_TEMPLATES=templates)
+        if not fork:
+            self.proc = subprocess.Popen([sys.executable, "-m", "unittest", name], cwd=ROOT, env=env, stdout=self.log,
+                                         stderr=subprocess.STDOUT)
+            return
+        if threading.active_count() != 1:
+            raise RuntimeError("tests/run.py must have one thread when it forks")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self.pid = os.fork()
+        if not self.pid:
+            for other in others:
+                other.log.close()
+            _child(name, env, self.log)
+
+    def poll(self) -> int | None:
+        """The exit code once it ended, or 124 after the time limit."""
+        if self.proc:
+            self.code = self.proc.poll()
+        else:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            self.code = os.waitstatus_to_exitcode(status) if pid else None
+        if self.code is None and time.monotonic() - self.started > TIMEOUT_S:
+            self.kill()
+            self.code = 124
+        return self.code
+
+    def kill(self) -> None:
+        if self.code is not None:
+            return  # already reaped: the number may belong to another process by now
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+        else:
+            os.kill(self.pid, 9)
+            os.waitpid(self.pid, 0)
+
+    def close(self) -> str:
+        self.log.seek(0)
+        text = self.log.read()
+        self.log.close()
+        _remove(self.home)
+        return text
+
+
+def run_parts(work: list[str], jobs: int, zygote: bool):
+    """Yield each result as its part ends. One thread starts and reaps every part, so a fork never copies a held lock."""
+    if zygote:
+        preload()
+    waiting, running = list(reversed(work)), []
+    templates = tempfile.mkdtemp(prefix="pg-templates-")
+    try:
+        while waiting or running:
+            while waiting and len(running) < jobs:
+                name = waiting.pop()
+                running.append(Part(name, zygote and can_fork(name), templates, running))
+            ended = [(part, code) for part in running if (code := part.poll()) is not None]
+            for part, code in ended:
+                running.remove(part)
+                yield result(part.name, code, part.close(), time.monotonic() - part.started)
+            if not ended:
+                time.sleep(0.01)
+    finally:
+        for part in running:
+            part.kill()
+            part.close()
+        _remove(templates)
+
+
+def result(name: str, code: int, text: str, seconds: float) -> dict:
     ran = re.search(r"^Ran (\d+) tests?", text, re.M)
     skipped = re.search(r"skipped=(\d+)", text)
     away = re.findall(r"^not for this machine: (.+)$", text, re.M)
     out = {"name": name.removeprefix("tests."), "ran": int(ran.group(1)) if ran else 0, "away": away, "text": text,
-           "skipped": int(skipped.group(1)) if skipped else 0, "seconds": time.monotonic() - started}
+           "skipped": int(skipped.group(1)) if skipped else 0, "seconds": seconds}
     empty = not out["ran"]
     # Python 3.12 and later exit 5 when a file has no test for this system. That is fine only when the file says so.
     out["bad"] = bool(out["skipped"] or (not away if empty else code) or code not in (0, 5))
@@ -330,7 +479,7 @@ def run_unit(name: str) -> dict:
 
 def main(argv: list[str]) -> int:
     try:
-        words, shard, list_only = parse_args(argv)
+        words, shard, list_only, zygote = parse_args(argv)
     except ValueError as exc:
         print(f"tests/run.py: {exc}", file=sys.stderr)
         return 2
@@ -348,15 +497,12 @@ def main(argv: list[str]) -> int:
     jobs = int(os.environ.get("TEST_JOBS") or min(6, os.cpu_count() or 1))
     started = time.monotonic()
     results = []
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        futures = [pool.submit(run_unit, unit) for unit in work]
-        for fut in concurrent.futures.as_completed(futures):
-            r = fut.result()
-            results.append(r)
-            print(f"{'FAIL' if r['bad'] else 'ok  '} {r['name']}: {r['ran']} run, {r['skipped']} skipped, "
-                  f"{r['seconds']:.1f}s", flush=True)
-            if r["bad"]:
-                print(r["text"][-6000:], flush=True)
+    for r in run_parts(work, jobs, zygote):
+        results.append(r)
+        print(f"{'FAIL' if r['bad'] else 'ok  '} {r['name']}: {r['ran']} run, {r['skipped']} skipped, "
+              f"{r['seconds']:.1f}s", flush=True)
+        if r["bad"]:
+            print(r["text"][-6000:], flush=True)
     away = sorted({name for r in results for name in r["away"]})
     for name in away:
         print(f"not for this machine: {name}")
