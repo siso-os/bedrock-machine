@@ -251,9 +251,12 @@ class Finished(Copies):
         self.assertEqual(self.why(path), "git-was-told-to-overlook-a-file")
         git(path, "update-index", "--no-skip-worktree", "README.md")
         git(path, "checkout", "--", "README.md")
+        git(path, "update-index", "-q", "--refresh")
+        git(path, "sparse-checkout", "init", "--no-cone")
         git(path, "sparse-checkout", "set", "--no-cone", "/README.md")
         self.idle("skipped", 7)
-        self.assertIn("S skipped.txt", git(path, "ls-files", "-v"))
+        listed = git(path, "ls-files", "-v")
+        self.assertIn("S skipped.txt", listed, f"sparse-checkout list={git(path, 'sparse-checkout', 'list')!r}")
         self.assertEqual([row["path"] for row in self.sweep()["removed"]], [path])
 
     def test_a_copy_somebody_opens_after_the_first_look_stays(self) -> None:
