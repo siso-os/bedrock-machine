@@ -20,7 +20,7 @@ _MODULES = """
 __init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset
 dedupe disk_mcp doctor_fix dup_repos ephemeral fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
-pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces telemetry
+pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces sre_guards telemetry
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
@@ -29,7 +29,7 @@ _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
 PUBLIC_FILES = (
-    "bin/born", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-machine-doctor",
+    "bin/born", "bin/siso-alert-doctor", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-machine-doctor",
     "bin/siso-release-receive", "bin/siso-vault-serve",
     "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
