@@ -7,12 +7,12 @@ permissions:
   contents: read
 jobs:
   basics:
-    uses: siso-os/siso-ecosystem/.github/workflows/basics.yml@caf3a997c86bc40a1b6612d9d154b42df2e3883f # v3.40.0
+    uses: siso-os/siso-ecosystem/.github/workflows/basics.yml@768d7af332423485934ad2e7d4174c7f9711da9e # v3.42.0
     with:
       runs-on: ubuntu-24.04
   siso-wiring-gate:
-    uses: siso-os/siso-ecosystem/.github/workflows/ci-fast.yml@caf3a997c86bc40a1b6612d9d154b42df2e3883f # v3.40.0
+    uses: siso-os/siso-ecosystem/.github/workflows/ci-fast.yml@768d7af332423485934ad2e7d4174c7f9711da9e # v3.42.0
     with:
       runs-on: ubuntu-24.04
-      ref: caf3a997c86bc40a1b6612d9d154b42df2e3883f # v3.40.0
+      ref: 768d7af332423485934ad2e7d4174c7f9711da9e # v3.42.0
       clock: ${{ github.event_name == 'push' && 'trunk' || 'pr' }}
