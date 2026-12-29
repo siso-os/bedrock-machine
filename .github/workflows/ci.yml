@@ -43,8 +43,8 @@ jobs:
         id: gitleaks-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/tools
-          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ steps.gitleaks-meta.outputs.version }}-${{ steps.gitleaks-meta.outputs.sha256 }}
+          path: ${{ runner.temp }}/gitleaks-cache/gitleaks.tgz
+          key: gitleaks-tgz-${{ runner.os }}-${{ runner.arch }}-${{ steps.gitleaks-meta.outputs.version }}-${{ steps.gitleaks-meta.outputs.sha256 }}
       - name: gitleaks
         env:
           VERSION: ${{ steps.gitleaks-meta.outputs.version }}
@@ -52,13 +52,15 @@ jobs:
           SHA256: ${{ steps.gitleaks-meta.outputs.sha256 }}
           CACHE_HIT: ${{ steps.gitleaks-cache.outputs.cache-hit }}
         run: |
-          if [ "$CACHE_HIT" != "true" ] || [ ! -x "$RUNNER_TEMP/tools/gitleaks" ]; then
-            cd "$RUNNER_TEMP"
-            curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${BUILD}.tar.gz"
-            echo "${SHA256}  gitleaks.tgz" | shasum -a 256 -c -
-            mkdir -p tools && tar xzf gitleaks.tgz -C tools gitleaks
-            rm -f gitleaks.tgz
+          cache_dir="$RUNNER_TEMP/gitleaks-cache"
+          tgz="$cache_dir/gitleaks.tgz"
+          mkdir -p "$cache_dir" "$RUNNER_TEMP/tools"
+          if [ "$CACHE_HIT" != "true" ] || [ ! -f "$tgz" ] || ! printf '%s  %s\n' "$SHA256" "$tgz" | shasum -a 256 -c - >/dev/null 2>&1; then
+            rm -f "$tgz"
+            curl -fsSLo "$tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${BUILD}.tar.gz"
           fi
+          printf '%s  %s\n' "$SHA256" "$tgz" | shasum -a 256 -c -
+          tar xzf "$tgz" -C "$RUNNER_TEMP/tools" gitleaks
           test -x "$RUNNER_TEMP/tools/gitleaks"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: No secret in any commit
@@ -102,8 +104,8 @@ jobs:
         id: gitleaks-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/tools
-          key: gitleaks-${{ runner.os }}-${{ runner.arch }}-${{ steps.gitleaks-meta.outputs.version }}-${{ steps.gitleaks-meta.outputs.sha256 }}
+          path: ${{ runner.temp }}/gitleaks-cache/gitleaks.tgz
+          key: gitleaks-tgz-${{ runner.os }}-${{ runner.arch }}-${{ steps.gitleaks-meta.outputs.version }}-${{ steps.gitleaks-meta.outputs.sha256 }}
       - name: gitleaks
         env:
           VERSION: ${{ steps.gitleaks-meta.outputs.version }}
@@ -111,13 +113,16 @@ jobs:
           SHA256: ${{ steps.gitleaks-meta.outputs.sha256 }}
           CACHE_HIT: ${{ steps.gitleaks-cache.outputs.cache-hit }}
         run: |
-          if [ "$CACHE_HIT" != "true" ] || [ ! -x "$RUNNER_TEMP/tools/gitleaks" ]; then
-            cd "$RUNNER_TEMP"
-            curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${BUILD}.tar.gz"
-            echo "${SHA256}  gitleaks.tgz" | shasum -a 256 -c -
-            mkdir -p tools && tar xzf gitleaks.tgz -C tools gitleaks
-            rm -f gitleaks.tgz
+          # test_v47_saves, test_v30_tiering, and test_phase2_adversarial require gitleaks on PATH; full-history repo scan runs once in fast-checks.
+          cache_dir="$RUNNER_TEMP/gitleaks-cache"
+          tgz="$cache_dir/gitleaks.tgz"
+          mkdir -p "$cache_dir" "$RUNNER_TEMP/tools"
+          if [ "$CACHE_HIT" != "true" ] || [ ! -f "$tgz" ] || ! printf '%s  %s\n' "$SHA256" "$tgz" | shasum -a 256 -c - >/dev/null 2>&1; then
+            rm -f "$tgz"
+            curl -fsSLo "$tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_${BUILD}.tar.gz"
           fi
+          printf '%s  %s\n' "$SHA256" "$tgz" | shasum -a 256 -c -
+          tar xzf "$tgz" -C "$RUNNER_TEMP/tools" gitleaks
           test -x "$RUNNER_TEMP/tools/gitleaks"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Resolve Linux package cache key
@@ -132,12 +137,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/apt-archives
-          key: apt-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-meta.outputs.os_id }}-v1
+          key: apt-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-meta.outputs.os_id }}-v2
       - name: Btrfs, restic and distribution PostgreSQL tools
         if: runner.os == 'Linux'
         run: |
           deb_cache="$RUNNER_TEMP/apt-archives"
-          mkdir -p "$deb_cache/partial"
+          mkdir -p "$deb_cache"
           find_pg_bin() {
             local d tool ok
             [ -d /usr/lib/postgresql ] || return 0
@@ -167,25 +172,23 @@ jobs:
           mapfile -t pkgs < <(missing_pkgs)
           if [ "${#pkgs[@]}" -gt 0 ]; then
             shopt -s nullglob
-            cached_debs=("$deb_cache"/*.deb)
-            shopt -u nullglob
-            dpkg_ok=0
-            if [ "${#cached_debs[@]}" -gt 0 ]; then
-              if sudo dpkg -i --skip-same-version "${cached_debs[@]}"; then
-                dpkg_ok=1
-                mapfile -t pkgs < <(missing_pkgs)
+            for f in "$deb_cache"/*.deb; do
+              if [ -f "$f" ] && [ ! -L "$f" ]; then
+                sudo install -m 0644 "$f" /var/cache/apt/archives/
               fi
-            fi
-            if [ "$dpkg_ok" -eq 0 ] || [ "${#pkgs[@]}" -gt 0 ]; then
-              sudo apt-get update -qq
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq --no-install-recommends \
-                -o APT::Keep-Downloaded-Packages=true \
-                -o Dir::Cache::Archives="$deb_cache" \
-                "${pkgs[@]}"
-              sudo chown -R "$USER" "$deb_cache"
-            fi
+            done
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              -o APT::Keep-Downloaded-Packages=true \
+              "${pkgs[@]}"
+            rm -f "$deb_cache"/*.deb
+            for f in /var/cache/apt/archives/*.deb; do
+              if [ -f "$f" ] && [ ! -L "$f" ]; then
+                cp -f "$f" "$deb_cache"/
+              fi
+            done
+            shopt -u nullglob
           fi
-          rm -rf "$deb_cache/partial" "$deb_cache/lock"
           command -v restic >/dev/null
           restic version
           command -v mkfs.btrfs >/dev/null
