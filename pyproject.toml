@@ -33,6 +33,7 @@ siso-client-health = "ops.client_health:main"
 siso-machine-doctor = "ops.machine_doctor:main"
 siso-vm-admit = "ops.vm_admit:main"
 siso-pg-plan = "disk_os.pg_plan.cli:main"
+siso-patch-edge = "disk_os.patch_and_edge:main"
 
 [tool.setuptools]
 include-package-data = false
