@@ -23,8 +23,8 @@ def _write(path: str, data: bytes) -> str:
 def _age(path: str, hours: float) -> None:
     ts = time.time() - hours * 3600.0
     if os.path.isdir(path) and not os.path.islink(path):
-        for cur, dirs, files in os.walk(path):
-            for name in dirs + files:
+        for cur, dirs, files in os.walk(path, topdown=False):
+            for name in files + dirs:
                 os.utime(os.path.join(cur, name), (ts, ts), follow_symlinks=False)
     os.utime(path, (ts, ts), follow_symlinks=False)
 
@@ -37,7 +37,12 @@ def _git(repo: str, *args: str) -> None:
         GIT_COMMITTER_NAME="Test",
         GIT_COMMITTER_EMAIL="test@example.com",
     )
-    subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-C", repo, *args],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
 
 
 class CacheKeepLatestMaxMibTests(unittest.TestCase):
