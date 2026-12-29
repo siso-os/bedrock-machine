@@ -328,7 +328,8 @@ def measure_timings(root: Path, inputs_digest: str) -> dict[str, Any]:
     return receipt
 
 
-def _load_timings(root: Path, inputs_digest: str) -> dict:
+def _load_timings(root: Path, inputs_digest: str | None) -> dict:
+    """Validate the receipt. Without a digest it may describe older timed code, but must still be well formed."""
     raw = (root / TIMINGS_REL).read_bytes()
     data = json.loads(raw)
     values = data.get("measurements_ms")
@@ -336,7 +337,9 @@ def _load_timings(root: Path, inputs_digest: str) -> dict:
     if (data.get("schema") != TIMINGS_SCHEMA or not isinstance(values, dict) or values.keys() != expected
             or any(type(v) not in (float, int) or v < 0 for v in values.values())):
         raise ValueError(f"invalid timings receipt in {TIMINGS_REL}")
-    if data.get("inputsDigest") != inputs_digest:
+    if not re.fullmatch("[0-9a-f]{64}", str(data.get("inputsDigest"))):
+        raise ValueError(f"{TIMINGS_REL}: inputsDigest is not a digest")
+    if inputs_digest is not None and data["inputsDigest"] != inputs_digest:
         raise ValueError(f"{TIMINGS_REL}: inputsDigest mismatch, remeasure with --measure-timings")
     if raw != _pretty(data):
         raise ValueError(f"{TIMINGS_REL}: non-canonical receipt bytes")
@@ -537,7 +540,7 @@ def _checks(root: Path) -> list[dict]:
     lines = (root / CI).read_text(encoding="utf-8").splitlines()
     checks = []
     for key, command in (("boundary", "python3 tests/run.py boundary"),
-                         ("inspection", f"python3 -B {EMITTER} --check"),
+                         ("inspection", f"python3 -B {EMITTER} --check-tree"),
                          ("log-scrub", "cargo test --manifest-path core/native/log-scrub/Cargo.toml --offline --locked"),
                          ("tests", "python3 tests/run.py")):
         line = next((n for n, text in enumerate(lines, 1) if text.strip() == "run: " + command), None)
@@ -547,11 +550,14 @@ def _checks(root: Path) -> list[dict]:
     return checks
 
 
+def _inventory_line(counts: dict) -> str:
+    return (f"Tracked inventory · {counts['commands']} bin commands · "
+            f"{counts['tests']} tests · {counts['plantedBugs']} planted faults")
+
+
 def _boot(root: Path, counts: dict) -> bytes:
     template = (root / "docs/agents.in.md").read_bytes().decode("utf-8")
-    inventory = (f"Tracked inventory · {counts['commands']} bin commands · "
-                 f"{counts['tests']} tests · {counts['plantedBugs']} planted faults")
-    page = template.replace("{{inventory}}", inventory).encode("utf-8")
+    page = template.replace("{{inventory}}", _inventory_line(counts)).encode("utf-8")
     if not 0 < len(page) <= 4096:
         raise ValueError(f"AGENTS.md must be 1..4096 UTF-8 bytes, got {len(page)}")
     return page
@@ -580,41 +586,111 @@ def _inspection(root: Path, modes: dict[str, str], boot: bytes, native: dict) ->
     }
 
 
+def _render(*, measure: bool = False, fresh: bool = True) -> tuple[dict, dict, dict[str, bytes]]:
+    """Native facts, the timings receipt and every output, from tracked files only."""
+    with tempfile.TemporaryDirectory(prefix="machine-inspection-") as directory:
+        root = Path(directory)
+        modes = _snapshot(root)
+        inputs_digest = _timing_digest(root, modes)
+        if measure:
+            (root / TIMINGS_REL).write_bytes(_pretty(measure_timings(root, inputs_digest)))
+        receipt = _load_timings(root, inputs_digest if fresh else None)
+        native = facts(root, receipt)
+        page = _boot(root, native["counts"])
+        record = _inspection(root, modes, page, native)
+        outputs = {
+            "AGENTS.md": page,
+            "ECOSYSTEM.json": _canonical({"schema": "siso.ecosystem/1", "inspection": record}),
+            "site-facts.json": _pretty(native),
+        }
+        if measure:
+            outputs[TIMINGS_REL] = _pretty(receipt)
+        return native, receipt, outputs
+
+
+def _committed_problems() -> list[str]:
+    """Do the committed outputs agree with each other? They may be older than the tree."""
+    problems = []
+
+    def expect(ok, detail: str) -> None:
+        if not ok:
+            problems.append(detail)
+
+    for name in (*OUTPUTS, TIMINGS_REL):
+        path = ROOT / name
+        if path.is_symlink() or not path.is_file():
+            return [f"missing or unsafe output: {name}"]
+        staged = subprocess.check_output(["git", "show", ":" + name], cwd=ROOT)
+        expect(staged == path.read_bytes(), f"{name}: the index differs from the worktree")
+    boot = (ROOT / "AGENTS.md").read_bytes()
+    document, public = (json.loads((ROOT / name).read_bytes()) for name in ("ECOSYSTEM.json", "site-facts.json"))
+    receipt = _load_timings(ROOT, None)
+    expect((ROOT / "ECOSYSTEM.json").read_bytes() == _canonical(document), "ECOSYSTEM.json: not canonical JSON")
+    expect((ROOT / "site-facts.json").read_bytes() == _pretty(public), "site-facts.json: not canonical JSON")
+    expect(document.keys() == {"schema", "inspection"} and document["schema"] == "siso.ecosystem/1",
+           "ECOSYSTEM.json: invalid schema")
+    record = document["inspection"]
+    expect((record["schema"], record["id"], record["domain"], record["repository"], record["status"], record["outputs"])
+           == ("siso.inspection/1", PROJECT, DOMAIN, REPOSITORY, "verified", list(OUTPUTS)),
+           "ECOSYSTEM.json: invalid inspection schema, identity, status or outputs")
+    expect(re.fullmatch("[0-9a-f]{64}", record["inputsSha256"]), "ECOSYSTEM.json: inputsSha256 is not a digest")
+    expect(record["boot_bytes"] == len(boot) and 0 < len(boot) <= 4096,
+           f"ECOSYSTEM.json: boot_bytes {record['boot_bytes']}, AGENTS.md has {len(boot)}")
+    counts = record["counts"]
+    for group in ("components", "edges", "sources", "capabilities", "checks", "benchmarks"):
+        rows = record[group]
+        expect(counts[group] == len(rows), f"ECOSYSTEM.json: count of {group}")
+        keys = [(row["from"], row["to"]) if group == "edges" else row["id"] for row in rows]
+        expect(len(set(keys)) == len(keys), f"ECOSYSTEM.json: duplicate {group}")
+    for kind in ("cli", "hook", "mcp", "part", "shelf", "skill", "unit"):
+        expect(counts["capabilities." + kind] == sum(row["kind"] == kind for row in record["capabilities"]),
+               f"ECOSYSTEM.json: count of capabilities.{kind}")
+    owners = {row["id"] for row in record["components"]}
+    ends = {f"{PROJECT}/{owner}" for owner in owners}
+    expect(all({row["from"], row["to"]} <= ends for row in record["edges"]), "ECOSYSTEM.json: edge endpoint")
+    expect(all(row["owner"] in owners for row in record["capabilities"]), "ECOSYSTEM.json: capability owner")
+    expect((public["schema"], public["id"], public["domain"], public["repository"])
+           == ("siso.site-facts/2", PROJECT, DOMAIN, REPOSITORY), "site-facts.json: invalid schema or identity")
+    expect(public["counts"]["tests"] == public["parity"]["total_tests"] == counts["tests.discovered"],
+           "site-facts.json: test count differs from ECOSYSTEM.json")
+    expect(all(public["timings"][key] == receipt[key] for key in ("platform", "python", "measurements_ms")),
+           f"site-facts.json: timings differ from {TIMINGS_REL}")
+    # Counts may lag, but policy prose may not: an edit to the boot template must ship its page.
+    template = (ROOT / "docs/agents.in.md").read_bytes()
+    expect(boot == template.replace(b"{{inventory}}", _inventory_line(public["counts"]).encode()),
+           "AGENTS.md: differs from docs/agents.in.md and the counts in site-facts.json")
+    return problems
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="compare bytes without writing or measuring")
+    mode.add_argument("--check-tree", action="store_true",
+                      help="render the tree and check the committed outputs agree; counts and digests may be old")
     mode.add_argument("--measure-timings", action="store_true", help="refresh isolated timings and regenerate")
     mode.add_argument("--stdout", action="store_true", help="print site-facts.json without writing")
     parser.add_argument("--native", action="store_true", help="print native facts with measurement provenance")
     args = parser.parse_args(argv)
-    if args.native and (args.check or args.measure_timings):
+    if args.native and (args.check or args.check_tree or args.measure_timings):
         parser.error("--native is a read-only output mode")
 
     try:
-        with tempfile.TemporaryDirectory(prefix="machine-inspection-") as directory:
-            root = Path(directory)
-            modes = _snapshot(root)
-            inputs_digest = _timing_digest(root, modes)
-            if args.measure_timings:
-                measured = measure_timings(root, inputs_digest)
-                (root / TIMINGS_REL).write_bytes(_pretty(measured))
-            receipt = _load_timings(root, inputs_digest)
-            native = facts(root, receipt)
+        if args.check_tree:
+            native, _, outputs = _render(fresh=False)
+            again = _render(fresh=False)[2]
+            unstable = [f"{name}: two renders differ" for name in outputs if outputs[name] != again[name]]
+            problems = unstable + _committed_problems()
+            if problems:
+                raise ValueError("\n".join(problems))
+            outputs = {}
+        else:
+            native, receipt, outputs = _render(measure=args.measure_timings)
             if args.native or args.stdout:
                 if args.native:
                     native["timings"]["measured_at"] = receipt["measured_at"]
                 sys.stdout.buffer.write(_pretty(native))
                 return 0
-            page = _boot(root, native["counts"])
-            record = _inspection(root, modes, page, native)
-            outputs = {
-                "AGENTS.md": page,
-                "ECOSYSTEM.json": _canonical({"schema": "siso.ecosystem/1", "inspection": record}),
-                "site-facts.json": _pretty(native),
-            }
-            if args.measure_timings:
-                outputs[TIMINGS_REL] = _pretty(receipt)
 
         for name, expected in outputs.items():
             path = ROOT / name
@@ -624,14 +700,14 @@ def main(argv: list[str] | None = None) -> int:
                 if args.check:
                     raise ValueError(f"{name} differs. Run python3 -B {EMITTER}")
                 path.write_bytes(expected)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         print(f"inspection: {exc}", file=sys.stderr)
         return 1
 
     counts = native["counts"]
     print(f"site-facts.json, ECOSYSTEM.json, AGENTS.md and {TIMINGS_REL} OK "
           f"(tests={counts['tests']}, runtimeDeps={counts['runtimeDependencies']}, "
-          f"agentImports={counts['agentImportsInKernel']}, boot={len(page)} bytes)")
+          f"agentImports={counts['agentImportsInKernel']}, boot={(ROOT / 'AGENTS.md').stat().st_size} bytes)")
     return 0
 
 

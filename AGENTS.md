@@ -3,7 +3,7 @@
 
 This machine kernel guards disk and memory, reports health, installs signed releases and verifies PostgreSQL recovery. Client machines run it without a coding agent.
 
-Tracked inventory · 12 bin commands · 1014 tests · 28 planted faults
+Tracked inventory · 12 bin commands · 1017 tests · 28 planted faults
 
 ## Where to work
 
@@ -20,8 +20,8 @@ Use Python 3.12+, a C compiler, Git 2.54+ for checkout hooks and PostgreSQL 16+ 
 ```sh
 python3 -B tests/run.py boundary
 TZ=UTC python3 -B tests/run.py
-python3 -B bin/emit-site-facts.py --check
+python3 -B bin/emit-site-facts.py --check-tree
 gitleaks git --redact --no-banner .
 ```
 
-Stage new inputs before rendering. Run `python3 -B bin/emit-site-facts.py` to refresh `ECOSYSTEM.json`, `site-facts.json` and this page. Use `--native` to print native facts. The check reads the pinned receipt without timing anything. Use `--measure-timings` only for an intentional sandbox measurement after changing the timed code or workload.
+After editing `docs/agents.in.md`, run `python3 -B bin/emit-site-facts.py` to refresh `ECOSYSTEM.json`, `site-facts.json` and this page. Other changes leave them and the timings receipt alone: `--check-tree` lets them lag, and `release/*` refreshes them for the strict `--check`. Use `--native` to print native facts. The check reads the pinned receipt without timing anything. Use `--measure-timings` only for an intentional sandbox measurement after changing the timed code or workload.

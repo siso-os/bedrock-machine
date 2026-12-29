@@ -34,6 +34,15 @@ class SiteFacts(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("emitter", cls.root / SCRIPT)
         cls.emitter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.emitter)
+        # A routine change may leave ROOT's generated files old. Strict tests start from a refreshed
+        # copy. Only the digest is renewed: no test may time anything.
+        with tempfile.TemporaryDirectory() as snapshot:
+            modes = cls.emitter._snapshot(Path(snapshot))
+            digest = cls.emitter._timing_digest(Path(snapshot), modes)
+        receipt = json.loads((cls.root / RECEIPT).read_bytes())
+        (cls.root / RECEIPT).write_bytes(cls.emitter._pretty({**receipt, "inputsDigest": digest}))
+        subprocess.run([sys.executable, "-B", SCRIPT], cwd=cls.root, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "add", "-f", "."], cwd=cls.root, check=True)
 
     def emit(self, *flags, expect=0):
         result = subprocess.run([sys.executable, "-B", SCRIPT, *flags], cwd=self.root,
@@ -202,4 +211,91 @@ class SiteFacts(unittest.TestCase):
         self.assertEqual(facts["parity"]["ci_os_matrix"], ["ubuntu-latest", "macos-15-intel"])
         workflow = self.read(".github/workflows/ci.yml").decode()
         self.assertIn("runs-on: ${{ matrix.os }}", workflow)
-        self.assertRegex(workflow, r"(?m)^      - name: [^\n]+\n        run: python3 -B bin/emit-site-facts\.py --check$")
+        for condition, flag in ((r"startsWith", "--check"), (r"!startsWith", "--check-tree")):
+            self.assertRegex(workflow, r"(?m)^      - name: [^\n]+\n        if: \$\{\{ " + condition
+                             + r"\(github\.head_ref, 'release/'\) \}\}\n        run: python3 -B bin/emit-site-facts\.py " + flag + "$")
+        self.assertEqual(workflow.count("emit-site-facts.py --check"), 2)
+
+    def stage(self, name, data):
+        (self.root / name).write_bytes(data)
+        subprocess.run(["git", "add", "-f", name], cwd=self.root, check=True)
+
+    def test_check_tree_accepts_unrelated_and_timed_code_edits(self):
+        self.emit("--check-tree")
+        for name in ("README.md", "core/disk_os/mutator.py", "tests/test_boundary.py"):
+            original = self.read(name)
+            self.addCleanup(self.stage, name, original)
+            self.stage(name, original + b"\n# one more line\n")
+        extra = "tests/test_one_more.py"
+        self.addCleanup(subprocess.run, ["git", "rm", "-qf", extra], cwd=self.root, check=True)
+        self.stage(extra, b"def test_extra(): pass\n")
+        self.assertIn("inputsDigest", self.emit("--check", expect=1).stderr)
+        self.emit("--check-tree")
+
+    def test_check_tree_rejects_every_planted_corruption(self):
+        eco, facts, template = "ECOSYSTEM.json", "site-facts.json", "docs/agents.in.md"
+        clean = {name: self.read(name) for name in (*OUTPUTS, RECEIPT, template, "layers.json", "SOURCES.json",
+                                                    "core/disk_os/policy.py")}
+
+        def edit(name, change):
+            data = json.loads(clean[name])
+            change(data)
+            return name, (self.emitter._canonical if name == eco else self.emitter._pretty)(data)
+
+        faults = {
+            "schema": (edit(eco, lambda d: d.update(schema="siso.ecosystem/9")), "ECOSYSTEM.json: invalid schema"),
+            "domain": (edit(eco, lambda d: d["inspection"].update(domain="other")), "invalid inspection schema"),
+            "facts schema": (edit(facts, lambda d: d.update(schema="siso.site-facts/1")), "site-facts.json: invalid schema"),
+            "boot_bytes": (edit(eco, lambda d: d["inspection"].update(boot_bytes=1)), "boot_bytes 1"),
+            "inputs": (edit(eco, lambda d: d["inspection"].update(inputsSha256="none")), "inputsSha256"),
+            "inventory count": (edit(eco, lambda d: d["inspection"]["counts"].update(edges=99)), "count of edges"),
+            "dropped row": (edit(eco, lambda d: d["inspection"]["capabilities"].pop()), "count of capabilities"),
+            "edge to nowhere": (edit(eco, lambda d: d["inspection"]["edges"][0].update(to="bedrock-machine/gone")), "edge endpoint"),
+            "lost field": (edit(eco, lambda d: d["inspection"].pop("edges")), "edges"),
+            "public tests": (edit(facts, lambda d: d["counts"].update(tests=9999)), "test count differs"),
+            "public faults": (edit(facts, lambda d: d["counts"].update(plantedBugs=9999)), "AGENTS.md: differs"),
+            "public timing": (edit(facts, lambda d: d["timings"]["measurements_ms"].update(quarantine_undo_ms=0.01)), "timings differ"),
+            "not JSON": ((eco, b"<<<<<<< ours\n"), "inspection:"),
+            "not canonical": ((facts, clean[facts] + b"\n"), "not canonical"),
+            "hand-edited boot page": (("AGENTS.md", clean["AGENTS.md"].replace(b"disk", b"disc", 1)), "AGENTS.md: differs"),
+            "template without its page": ((template, clean[template] + b"new rule\n"), "AGENTS.md: differs"),
+            "boot page over budget": ((template, clean[template] + b"x" * 4096 + b"\n"), "4096"),
+            "receipt schema": (edit(RECEIPT, lambda d: d.update(schema="other/1")), "invalid timings receipt"),
+            "receipt value": (edit(RECEIPT, lambda d: d["measurements_ms"].update(quarantine_undo_ms=-1)), "invalid timings receipt"),
+            "receipt digest": (edit(RECEIPT, lambda d: d.update(inputsDigest="0")), "inputsDigest is not a digest"),
+            "receipt bytes": ((RECEIPT, clean[RECEIPT] + b"\n"), "non-canonical"),
+            "broken layers": (("layers.json", b"{}\n"), "inspection:"),
+            "broken sources": (("SOURCES.json", b"{}\n"), "inspection:"),
+            "third-party import": (("core/disk_os/policy.py", clean["core/disk_os/policy.py"] + b"\nimport nonstandard\n"),
+                                   "boundary check failed"),
+        }
+        for label, ((name, data), message) in faults.items():
+            with self.subTest(fault=label):
+                self.assertNotEqual(data, clean[name])
+                self.stage(name, data)
+                if name in OUTPUTS or name == RECEIPT:  # the committed-file check alone must object
+                    try:
+                        errors = "\n".join(self.emitter._committed_problems())
+                    except (ValueError, KeyError) as exc:
+                        errors = f"inspection: {exc}"
+                else:
+                    errors = self.emit("--check-tree", expect=1).stderr
+                self.stage(name, clean[name])
+                self.assertIn(message, errors)
+        for name, data in (faults["schema"][0], faults["not JSON"][0], faults["receipt value"][0]):
+            self.stage(name, data)
+            self.emit("--check-tree", expect=1)
+            self.stage(name, clean[name])
+        self.emit("--check")
+
+    def test_check_tree_rejects_unstaged_missing_or_unstable_outputs(self):
+        name = "site-facts.json"
+        self.change(name, self.read(name) + b"\n")
+        self.assertIn("index differs", self.emit("--check-tree", expect=1).stderr)
+        (self.root / name).unlink()
+        self.assertIn("missing or unsafe output", self.emit("--check-tree", expect=1).stderr)
+        render = {"AGENTS.md": b"one"}
+        with patch.object(self.emitter, "_render", side_effect=[({}, {}, render), ({}, {}, {"AGENTS.md": b"two"})]), \
+                patch.object(self.emitter, "_committed_problems", return_value=[]), patch.object(sys, "stderr") as stderr:
+            self.assertEqual(self.emitter.main(["--check-tree"]), 1)
+        self.assertIn("two renders differ", "".join(call.args[0] for call in stderr.write.call_args_list))

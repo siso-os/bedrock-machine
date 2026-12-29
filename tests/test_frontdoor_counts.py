@@ -1,6 +1,7 @@
 """Unit and planted-fault tests for .github/frontdoor-counts.mjs."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -57,8 +58,12 @@ class FrontdoorCountsLiveTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         live = json.loads(proc.stdout)
 
-        site_facts = json.loads((ROOT / "site-facts.json").read_text(encoding="utf-8"))
-        ecosystem = json.loads((ROOT / "ECOSYSTEM.json").read_text(encoding="utf-8"))
+        # A live render: the committed copies may be older than this tree until a release.
+        spec = importlib.util.spec_from_file_location("emitter", ROOT / "bin/emit-site-facts.py")
+        emitter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(emitter)
+        site_facts, _, outputs = emitter._render(fresh=False)
+        ecosystem = json.loads(outputs["ECOSYSTEM.json"])
         wiring = json.loads((ROOT / "wiring-gate.config.json").read_text(encoding="utf-8"))
         bedrock_ci = json.loads((ROOT / "bedrock-ci.json").read_text(encoding="utf-8"))
 
