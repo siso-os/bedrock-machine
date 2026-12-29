@@ -67,6 +67,10 @@ SHORT_GATES_H = {**AGE_GATES_H, "cache": 4.0, "temp": 6.0}
 # A folder with a name somebody chose. The system's own temp root is emptied at each restart, so on a disk below its floor
 # a large one may go from there too, with the proof or the rescue copy that any other needs.
 NAMED, NAMED_GATE_H, NAMED_FROM = "named", 6.0, 20 * 1024 * 1024
+PRESSURE_NAMED_GATE_H = 2.0
+TMPFS_SPILL_MAX_ENTRY = 4 * 1024**3
+TMPFS_SPILL_MAX_RUN = 6 * 1024**3
+TMPFS_SPILL_MIN_DISK_FREE = 10 * 1024**3
 ORPHAN, ORPHAN_PER_RUN = "orphan", 50
 SESSIONS = ("session-*", "job-*", "com.apple.*")
 TEMP_PER_RUN = 200  # each may need a rescue copy, so a backlog goes over several runs
@@ -759,6 +763,46 @@ def rescue_house(policy: Policy) -> str | None:
     return None
 
 
+def _tmpfs_spill_root(house: str | None, date: str) -> str:
+    if house:
+        return os.path.join(house, "_data", "rescue", "tmp-evicted", date)
+    return os.path.join(os.path.expanduser("~/.cache/tmp-evicted"), date)
+
+
+def _spill_tmpfs_dir_to_disk(
+    src: str, dest_parent: str, slug: str, entry_bytes: int, min_disk_free: int | None = None
+) -> dict[str, Any]:
+    """Losslessly copy an unheld RAM-backed tmpfs directory to disk before removing it from tmpfs."""
+    try:
+        os.makedirs(dest_parent, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "reason": f"tmpfs-spill-mkdir:{exc}"}
+    if root_kind(dest_parent) == "tmpfs":
+        return {"ok": False, "reason": "tmpfs-spill-dest-is-tmpfs"}
+    try:
+        stv = os.statvfs(dest_parent)
+        avail = stv.f_bavail * stv.f_frsize
+    except OSError as exc:
+        return {"ok": False, "reason": f"tmpfs-spill-statvfs:{exc}"}
+    floor = TMPFS_SPILL_MIN_DISK_FREE if min_disk_free is None else min_disk_free
+    need = max(floor, entry_bytes * 3)
+    if avail < need:
+        return {"ok": False, "reason": f"tmpfs-spill-low-disk:{avail // (1024**3)}GiB"}
+    staging = unique_dir(dest_parent, f".spill-{slug}")
+    final_dest = unique_dir(dest_parent, slug)
+    try:
+        src_nonempty = bool(os.listdir(src))
+        shutil.copytree(src, staging, symlinks=True, ignore_dangling_symlinks=True)
+        if not os.path.isdir(staging) or (src_nonempty and not os.listdir(staging)):
+            shutil.rmtree(staging, ignore_errors=True)
+            return {"ok": False, "reason": "tmpfs-spill-verify-empty"}
+        os.rename(staging, final_dest)
+    except (OSError, shutil.Error) as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        return {"ok": False, "reason": f"tmpfs-spill-copy:{exc}"}
+    return {"ok": True, "dest": final_dest, "bytes": entry_bytes}
+
+
 def sweep_tmp(
     policy: Policy,
     store: LeaseStore | None,
@@ -811,6 +855,7 @@ def sweep_tmp(
     held_reasons: dict[str, int] = {}
     held_bytes = 0
     run_rescued = 0
+    run_spilled = 0
     orphan_seen = 0
     size_deadline = min(deadline, time.monotonic() + 1.0)
     roots_out: list[dict[str, Any]] = []
@@ -838,7 +883,7 @@ def sweep_tmp(
             _hold(real_root, "budget-exceeded", 0)
             break
         kind = root_kind(real_root)
-        emptied = kind == "os_tmp" or real_root.startswith(os.path.realpath(os.path.expanduser("~/.cache")) + os.sep)
+        emptied = kind in ("os_tmp", "tmpfs") or real_root.startswith(os.path.realpath(os.path.expanduser("~/.cache")) + os.sep)
         if pressure and kind != "tmpfs":
             roots_out.append({"root": real_root, "kind": kind, "swept": False, "reason": "persistent-never-pressure-swept"})
             continue
@@ -849,7 +894,7 @@ def sweep_tmp(
         }
         if short:
             gates.update(SHORT_GATES_H if emptied else AGE_GATES_H if kind == "persistent" else {})
-        gates[NAMED] = NAMED_GATE_H
+        gates[NAMED] = PRESSURE_NAMED_GATE_H if (pressure and kind == "tmpfs") else NAMED_GATE_H
         if kind == "persistent" and not pressure and policy.var_tmp_orphan_days >= 7.0:
             gates[ORPHAN] = policy.var_tmp_orphan_days * 24.0
         roots_out.append({"root": real_root, "kind": kind, "swept": True, "gates_h": gates})
@@ -890,7 +935,7 @@ def sweep_tmp(
                 continue
             # The name and the entry's own time cost nothing, and settle most of the thousands of entries here.
             cls = classify_entry(name, policy)
-            if (cls is None and short and emptied and stat_mod.S_ISDIR(st.st_mode)
+            if (cls is None and ((short and emptied) or (pressure and kind == "tmpfs")) and stat_mod.S_ISDIR(st.st_mode)
                     and not any(fnmatch.fnmatchcase(name, pat) for pat in SESSIONS)):
                 cls = NAMED
             elif (cls is None and kind == "persistent" and not pressure and policy.var_tmp_orphan_days >= 7.0
@@ -1010,8 +1055,24 @@ def sweep_tmp(
                 )
 
             if insp["hold"]:
-                _hold(path, insp["hold"], insp["bytes"] if insp["bytes"] > 0 else None)
-                continue
+                if (
+                    pressure
+                    and kind == "tmpfs"
+                    and cls == NAMED
+                    and insp["hold"] in ("walk-cap-exceeded", "rescue-over-entry-cap")
+                ):
+                    est_bytes = insp["bytes"] if insp["bytes"] > 0 else _bounded_tree_size(path, min(deadline, time.monotonic() + 2.0))[0]
+                    insp = {
+                        "hold": None,
+                        "bytes": est_bytes,
+                        "newest": insp["newest"] if insp["newest"] > 0 else st.st_mtime,
+                        "repos": [],
+                        "files": [],
+                        "force_tmpfs_spill": True,
+                    }
+                else:
+                    _hold(path, insp["hold"], insp["bytes"] if insp["bytes"] > 0 else None)
+                    continue
             age_h = (now - insp["newest"]) / 3600.0
             if age_h < gates[cls]:
                 _hold(path, f"age-gate:{cls}<{gates[cls]:g}h", insp["bytes"])
@@ -1047,70 +1108,114 @@ def sweep_tmp(
                     _hold(path, f"{cls}-contains-git-checkout", insp["bytes"])
                     continue
             else:
+                need_spill = bool(insp.get("force_tmpfs_spill"))
                 proofs: list[dict[str, Any]] = []
-                timed_out = False
-                for r in insp["repos"]:
-                    if time.monotonic() > deadline:
-                        timed_out = True
-                        break
-                    proofs.append(repo_proof(r, policy, ls_cache))
-                if timed_out:
-                    _hold(path, "budget-exceeded", insp["bytes"])
-                    continue
-                if any("git-unreadable" in p["reasons"] for p in proofs):
-                    _hold(path, "git-unreadable", insp["bytes"])
-                    continue
-                dirty_proofs = [p for p in proofs if not p["clean"]]
-                blobs = [f for f in insp["files"] if f in unknown_set]
-                if (dirty_proofs or blobs) and house is None:
-                    _hold(path, "no-rescue-house", insp["bytes"])
-                    continue
-                blob_bytes = sum(os.lstat(b).st_size for b in blobs if os.path.lexists(b))
-                if blob_bytes > entry_cap:
-                    _hold(path, "rescue-over-entry-cap", insp["bytes"])
-                    continue
-                if run_rescued + blob_bytes > run_cap:
-                    _hold(path, "rescue-over-run-cap", insp["bytes"])
-                    continue
-                if (dirty_proofs or blobs) and not apply:
-                    rescue_rec = {"would_rescue_blobs": len(blobs), "would_rescue_repos": len(dirty_proofs),
-                                  "blob_bytes": blob_bytes}
-                elif dirty_proofs or blobs:
-                    if time.monotonic() > deadline:
+                dirty_proofs: list[dict[str, Any]] = []
+                blobs: list[str] = []
+                blob_bytes = 0
+                if not need_spill:
+                    timed_out = False
+                    for r in insp["repos"]:
+                        if time.monotonic() > deadline:
+                            timed_out = True
+                            break
+                        proofs.append(repo_proof(r, policy, ls_cache))
+                    if timed_out:
                         _hold(path, "budget-exceeded", insp["bytes"])
                         continue
-                    assert house is not None
-                    dest_dir = os.path.join(house, "_data", "rescue", "tmp", date)
-                    spent = 0
-                    if dirty_proofs:
-                        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-                        pack_cap = min(entry_cap - blob_bytes, run_cap - run_rescued - blob_bytes,
-                                       int(policy.rescue_max_mib) * 1024 * 1024)
-                        entry_root = path if os.path.isdir(path) else real_root
-                        res = rescue_and_verify(entry_root, dirty_proofs, [], unique_dir(dest_dir, slugify(name)), pack_cap)
-                        if not res["ok"]:
-                            _hold(path, res["reason"], insp["bytes"])
+                    if any("git-unreadable" in p["reasons"] for p in proofs):
+                        if pressure and kind == "tmpfs" and cls == NAMED:
+                            need_spill = True
+                        else:
+                            _hold(path, "git-unreadable", insp["bytes"])
                             continue
-                        spent += res["pack_bytes"]
-                        rescue_rec["pack"] = res["pack"]
-                    if blobs:
-                        br = write_blob_rescue(real_root, blobs, dest_dir, slugify(name))
-                        if not br["ok"]:
-                            _hold(path, br["reason"], insp["bytes"])
+                    if not need_spill:
+                        dirty_proofs = [p for p in proofs if not p["clean"]]
+                        blobs = [f for f in insp["files"] if f in unknown_set]
+                        blob_bytes = sum(os.lstat(b).st_size for b in blobs if os.path.lexists(b))
+                        if pressure and kind == "tmpfs" and cls == NAMED and (
+                            ((dirty_proofs or blobs) and house is None)
+                            or blob_bytes > entry_cap
+                            or run_rescued + blob_bytes > run_cap
+                        ):
+                            need_spill = True
+
+                if need_spill:
+                    if insp["bytes"] > TMPFS_SPILL_MAX_ENTRY:
+                        _hold(path, "tmpfs-spill-over-entry-cap", insp["bytes"])
+                        continue
+                    if run_spilled + insp["bytes"] > TMPFS_SPILL_MAX_RUN:
+                        _hold(path, "tmpfs-spill-over-run-cap", insp["bytes"])
+                        continue
+                    spill_parent = _tmpfs_spill_root(house, date)
+                    if not apply:
+                        rescue_rec = {"would_spill_tmpfs_to": spill_parent, "bytes": insp["bytes"]}
+                    else:
+                        sp = _spill_tmpfs_dir_to_disk(path, spill_parent, slugify(name), insp["bytes"])
+                        if not sp["ok"]:
+                            _hold(path, sp["reason"], insp["bytes"])
                             continue
-                        spent += br["bytes"]
-                        rescue_rec.update(tar=br["tar"], manifest=br["manifest"], members=br["members"])
-                    run_rescued += spent
-                    rescue_rec["bytes"] = spent
-                    if store is not None:
-                        store.record_receipt(
-                            tenant=house_label(house), action="RESCUE_TMP", level="L1", path=path,
-                            dest_kind="rescue-tar" if blobs else "rescue-pack",
-                            dest_ref=rescue_rec.get("tar") or rescue_rec.get("pack"),
-                            proofs=[{"check": "unknown-blobs", "count": len(blobs)},
-                                    {"check": "git-repos-rescued", "count": len(dirty_proofs)},
-                                    {"check": "read-back-sha256"}],
-                        )
+                        run_spilled += insp["bytes"]
+                        rescue_rec = {"spill_dest": sp["dest"], "bytes": insp["bytes"]}
+                        if store is not None:
+                            store.record_receipt(
+                                tenant=house_label(house) if house else "default",
+                                action="SPILL_TMPFS",
+                                level="L1",
+                                path=path,
+                                dest_kind="tmpfs-spill",
+                                dest_ref=sp["dest"],
+                                proofs=[{"check": "tmpfs-pressure-named-eviction"}, {"check": "verified-copy-on-disk"}],
+                            )
+                else:
+                    if (dirty_proofs or blobs) and house is None:
+                        _hold(path, "no-rescue-house", insp["bytes"])
+                        continue
+                    if blob_bytes > entry_cap:
+                        _hold(path, "rescue-over-entry-cap", insp["bytes"])
+                        continue
+                    if run_rescued + blob_bytes > run_cap:
+                        _hold(path, "rescue-over-run-cap", insp["bytes"])
+                        continue
+                    if (dirty_proofs or blobs) and not apply:
+                        rescue_rec = {"would_rescue_blobs": len(blobs), "would_rescue_repos": len(dirty_proofs),
+                                      "blob_bytes": blob_bytes}
+                    elif dirty_proofs or blobs:
+                        if time.monotonic() > deadline:
+                            _hold(path, "budget-exceeded", insp["bytes"])
+                            continue
+                        assert house is not None
+                        dest_dir = os.path.join(house, "_data", "rescue", "tmp", date)
+                        spent = 0
+                        if dirty_proofs:
+                            os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+                            pack_cap = min(entry_cap - blob_bytes, run_cap - run_rescued - blob_bytes,
+                                           int(policy.rescue_max_mib) * 1024 * 1024)
+                            entry_root = path if os.path.isdir(path) else real_root
+                            res = rescue_and_verify(entry_root, dirty_proofs, [], unique_dir(dest_dir, slugify(name)), pack_cap)
+                            if not res["ok"]:
+                                _hold(path, res["reason"], insp["bytes"])
+                                continue
+                            spent += res["pack_bytes"]
+                            rescue_rec["pack"] = res["pack"]
+                        if blobs:
+                            br = write_blob_rescue(real_root, blobs, dest_dir, slugify(name))
+                            if not br["ok"]:
+                                _hold(path, br["reason"], insp["bytes"])
+                                continue
+                            spent += br["bytes"]
+                            rescue_rec.update(tar=br["tar"], manifest=br["manifest"], members=br["members"])
+                        run_rescued += spent
+                        rescue_rec["bytes"] = spent
+                        if store is not None:
+                            store.record_receipt(
+                                tenant=house_label(house), action="RESCUE_TMP", level="L1", path=path,
+                                dest_kind="rescue-tar" if blobs else "rescue-pack",
+                                dest_ref=rescue_rec.get("tar") or rescue_rec.get("pack"),
+                                proofs=[{"check": "unknown-blobs", "count": len(blobs)},
+                                        {"check": "git-repos-rescued", "count": len(dirty_proofs)},
+                                        {"check": "read-back-sha256"}],
+                            )
 
             if apply:
                 if time.monotonic() > deadline:
