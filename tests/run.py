@@ -26,132 +26,197 @@ SPLIT = (  # slow or multi-class files, run class by class
     "v29", "v33", "v34", "v36", "v40", "v43", "v47", "v51",
 )
 SPLIT_METHODS = frozenset({  # heavy classes with independent methods, split per test method
+    # test_erp_switch.Switch is intentionally kept unsplit: its setUpClass starts PostgreSQL + proof().
     "tests.test_planted_bugs.PlantedBugs",
     "tests.test_site_facts.SiteFacts",
     "tests.test_release_receiver.PowerCuts",
+    "tests.test_v40_finished_copies.Finished",
     "tests.test_v47_saves.Saves",
+    "tests.test_v51_share.Share",
 })
-DEFAULT_WEIGHT = 3.0
+DEFAULT_WEIGHT = 2.2
+LINUX_DEFAULT_WEIGHT = 1.2
 
-# Empirical CI seconds per unit (longest-processing-time-first ordering and shard balancing).
+# Empirical CI seconds per unit from run 52543457670 (LPT ordering and 3-shard balancing).
 # Prefix keys ending with "." apply to every method emitted from that class.
 MAC_WEIGHTS: dict[str, float] = {
-    "test_planted_bugs.PlantedBugs.test_postgres_guards_catch_each_mutation": 175.0,
-    "test_v27_guard": 118.0,
-    "test_erp_switch.Switch": 64.0,
-    "test_v40_finished_copies.Finished": 51.0,
-    "test_release_receiver.PowerCuts.test_a_release_that_fails_and_goes_back": 50.0,
-    "test_site_facts.SiteFacts.test_two_dates_and_untracked_files_produce_identical_bytes": 46.0,
-    "test_release_receiver.Sources": 46.0,
-    "test_v51_share.Share": 45.0,
-    "test_site_facts.SiteFacts.test_boot_limit_counts_utf8_bytes_including_final_newline": 43.0,
-    "test_restore_drill.RestoreDrillLiveTests": 43.0,
-    "test_planted_bugs.PlantedBugs.test_every_bug_is_noticed": 38.0,
-    "test_planted_bugs.PlantedBugs.test_the_same_tests_pass_without_a_bug": 37.0,
-    "test_v36_gate.GateTests": 37.0,
-    "test_v22_autopilot_fleet": 35.0,
-    "test_site_facts.SiteFacts.test_byte_drift_is_rejected_without_rewriting": 33.0,
-    "test_v29_lifecycle.OpsTests": 25.5,
-    "test_release_receiver.PowerCuts.test_a_first_release_that_creates_the_database": 25.5,
-    "test_release_receiver.PowerCuts.test_a_good_release": 25.0,
-    "test_site_facts.SiteFacts.test_native_facts_retain_parity_and_kernel_evidence": 25.0,
-    "test_v48_short_disk_tmp": 24.0,
-    "test_pg_recovery.Recovery": 23.5,
-    "test_release_receiver.People": 23.0,
-    "test_v30_tiering": 23.0,
-    "test_v43_keep_space.Thin": 20.0,
-    "test_v25_ephemeral_sessions": 19.5,
-    "test_v33_cores.LearningTests": 19.0,
-    "test_v66_deep_production_gaps": 18.5,
-    "test_v59_v4_native_atlas_core": 18.0,
-    "test_release_receiver.CommandLine": 18.0,
-    "test_v29_lifecycle.L2QuarantineTests": 17.5,
-    "test_boundary": 17.0,
-    "test_v61_spaces": 16.0,
-    "test_release_receiver.PowerCuts.test_a_breaking_release_that_fails": 15.0,
-    "test_release_receiver.Data": 15.0,
-    "test_v29_lifecycle.TmpTests": 14.5,
-    "test_v34_sight.Snapshots": 14.5,
-    "test_v35_no_useless_work": 14.0,
-    "test_v53_retention_audits": 13.0,
-    "test_turn_and_pool": 13.0,
-    "test_planted_bugs.PlantedBugs.test_enroll_tests_pass_without_a_bug": 12.5,
-    "test_v29_lifecycle.ScratchTests": 11.5,
-    "test_admission": 11.0,
-    "test_v60_native_c11_v5": 10.5,
-    "test_site_facts.SiteFacts.test_check_never_starts_measurements": 10.0,
-    "test_site_facts.SiteFacts.test_wrong_domain_fails_even_in_canonical_json": 10.0,
-    "test_v33_cores.ClaimTests": 9.5,
-    "test_pg_plan": 9.0,
-    "test_v42_file_watcher": 8.5,
-    "test_v64_software3_upgrade": 8.0,
-    "test_v34_sight.Walk": 7.5,
-    "test_v33_cores.ReadingTests": 7.5,
-    "test_v23_kernels_fleet": 7.5,
-    "test_v28_claims": 7.5,
-    "test_client_enroll": 7.0,
-    "test_v27_capacity": 7.0,
-    "test_v49_rescue_sessions": 7.0,
-    "test_v29_lifecycle.WorktreeActivityTests": 7.0,
-    "test_v29_lifecycle.EphemeralHardeningTests": 6.5,
+    "test_erp_switch.Switch": 75.5,
+    "test_site_facts.SiteFacts.test_byte_drift_is_rejected_without_rewriting": 55.7,
+    "test_release_receiver.PowerCuts.test_a_release_that_fails_and_goes_back": 42.7,
+    "test_release_receiver.Sources": 40.9,
+    "test_restore_drill.RestoreDrillLiveTests": 39.9,
+    "test_planted_bugs.PlantedBugs.test_every_bug_is_noticed": 39.4,
+    "test_planted_bugs.PlantedBugs.test_the_same_tests_pass_without_a_bug": 39.0,
+    "test_v29_lifecycle.OpsTests": 38.1,
+    "test_v36_gate.GateTests": 34.4,
+    "test_pg_recovery.Recovery": 34.2,
+    "test_site_facts.SiteFacts.test_boot_limit_counts_utf8_bytes_including_final_newline": 32.2,
+    "test_v66_deep_production_gaps": 31.4,
+    "test_release_receiver.PowerCuts.test_a_breaking_release_that_fails": 29.9,
+    "test_frontdoor_counts": 28.0,
+    # Split PG mutations: 8 Switch-based (~28s), 3 Recovery-based (~20s), 3 pure-Python (~2.5s).
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_final_admission_check_skipped": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_plan_and_artifact_bindings_ignored": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_due_job_accepted_during_probe": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_opening_writers_recorded_safe_before_ack": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reversal_reuses_writer_epoch": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reversal_loses_acknowledged_rows": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_incompatible_reader_reopened": 28.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reconnect_presents_old_epoch": 28.0,
+    "test_site_facts.SiteFacts.test_two_dates_and_untracked_files_produce_identical_bytes": 24.7,
+    "test_release_receiver.Data": 21.9,
+    "test_v61_spaces": 21.0,
+    "test_v60_native_c11_v5": 20.4,
+    "test_v30_tiering": 20.1,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_post_base_wal_unchecked": 20.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_different_timeline_accepted": 20.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_replayed_payload_ignored": 20.0,
+    "test_site_facts.SiteFacts.test_check_never_starts_measurements": 18.3,
+    "test_v29_lifecycle.L2QuarantineTests": 18.2,
+    "test_release_receiver.People": 17.4,
+    "test_v22_autopilot_fleet": 17.2,
+    "test_v35_no_useless_work": 16.8,
+    "test_v29_lifecycle.TmpTests": 16.0,
+    "test_v29_lifecycle.ScratchTests": 16.0,
+    "test_site_facts.SiteFacts.test_wrong_domain_fails_even_in_canonical_json": 15.8,
+    "test_admission": 14.5,
+    "test_v33_cores.LearningTests": 14.2,
+    "test_boundary": 13.8,
+    "test_v59_v4_native_atlas_core": 13.8,
+    "test_release_receiver.PowerCuts.test_a_first_release_that_creates_the_database": 12.7,
+    "test_v33_cores.ClaimTests": 12.2,
+    "test_v27_guard": 11.4,
+    "test_release_receiver.PowerCuts.test_a_good_release": 11.4,
+    "test_v43_keep_space.Thin": 11.2,
+    "test_client_enroll": 11.0,
+    "test_v49_rescue_sessions": 10.7,
+    "test_v25_ephemeral_sessions": 10.6,
+    "test_site_facts.SiteFacts.test_native_facts_retain_parity_and_kernel_evidence": 10.5,
+    "test_v53_retention_audits": 10.5,
+    "test_release_receiver.PowerCuts.test_a_killed_process_at_every_phase": 9.7,
+    "test_release_receiver.CommandLine": 9.3,
+    "test_v29_lifecycle.WorktreeActivityTests": 9.2,
+    "test_v28_claims": 8.8,
+    "test_production_box": 8.8,
+    "test_turn_and_pool": 8.7,
+    "test_v48_short_disk_tmp": 8.6,
+    "test_v26_mini_storage": 8.4,
+    "test_pg_plan": 8.0,
+    "test_v23_kernels_fleet": 7.8,
+    "test_v44_heard": 7.7,
+    "test_site_facts.SiteFacts.test_implementation_commands_and_harness_are_bound_to_the_measurement": 7.7,
+    "test_v34_sight.Snapshots": 7.4,
+    "test_v34_sight.Guard": 7.2,
+    "test_ephemeral_harness_tmpwatch": 7.0,
+    "test_can_move": 6.7,
+    "test_v33_cores.ReadingTests": 6.1,
+    "test_v62_topology_seeds": 6.0,
+    "test_v50_linux_keep_space": 5.9,
+    "test_v64_software3_upgrade": 5.7,
+    "test_v41_git_packs": 5.6,
+    "test_v61_storage_reclaim_fixes": 5.0,
+    "test_planted_bugs.PlantedBugs.test_enroll_tests_pass_without_a_bug": 5.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_production_policy_accepts_cleanup_roots": 2.5,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_missing_object_version_defaulted": 2.5,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_sqlite_receiver_takes_cluster": 2.5,
+    "test_v47_saves.Saves.": 8.4,
     "test_release_receiver.PowerCuts.": 6.0,
-    "test_v47_saves.Saves.": 6.0,
+    "test_v40_finished_copies.Finished.": 2.8,
+    "test_v51_share.Share.": 2.3,
 }
 
 LINUX_WEIGHTS: dict[str, float] = {
-    "test_planted_bugs.PlantedBugs.test_postgres_guards_catch_each_mutation": 73.0,
-    "test_erp_switch.Switch": 37.5,
-    "test_release_receiver.PowerCuts.test_a_release_that_fails_and_goes_back": 22.5,
-    "test_site_facts.SiteFacts.test_boot_limit_counts_utf8_bytes_including_final_newline": 21.0,
-    "test_v36_gate.GateTests": 20.0,
-    "test_pg_recovery.Recovery": 20.0,
-    "test_v23_kernels_fleet": 19.0,
-    "test_release_receiver.People": 18.5,
-    "test_site_facts.SiteFacts.test_two_dates_and_untracked_files_produce_identical_bytes": 16.0,
-    "test_release_receiver.Data": 15.0,
-    "test_v65_doctor_hud": 14.5,
-    "test_restore_drill.RestoreDrillLiveTests": 14.0,
-    "test_v40_finished_copies.Finished": 14.0,
-    "test_release_receiver.PowerCuts.test_a_first_release_that_creates_the_database": 13.0,
-    "test_site_facts.SiteFacts.test_byte_drift_is_rejected_without_rewriting": 12.5,
-    "test_v33_cores.LearningTests": 12.5,
-    "test_phase2_adversarial": 12.0,
-    "test_release_receiver.PowerCuts.test_a_good_release": 10.0,
-    "test_v61_spaces": 10.0,
-    "test_v29_lifecycle.OpsTests": 9.0,
-    "test_v66_deep_production_gaps": 9.0,
-    "test_client_enroll": 7.0,
-    "test_v60_native_c11_v5": 7.0,
-    "test_site_facts.SiteFacts.test_native_facts_retain_parity_and_kernel_evidence": 6.5,
-    "test_site_facts.SiteFacts.test_check_never_starts_measurements": 6.0,
-    "test_v51_share.Share": 6.0,
+    "test_erp_switch.Switch": 26.5,
+    "test_restore_drill.RestoreDrillLiveTests": 23.7,
+    "test_v36_gate.GateTests": 19.3,
+    "test_release_receiver.PowerCuts.test_a_good_release": 17.5,
+    "test_v23_kernels_fleet": 16.8,
+    "test_site_facts.SiteFacts.test_byte_drift_is_rejected_without_rewriting": 16.4,
+    "test_site_facts.SiteFacts.test_two_dates_and_untracked_files_produce_identical_bytes": 15.9,
+    "test_v65_doctor_hud": 15.1,
+    "test_pg_recovery.Recovery": 14.6,
+    "test_site_facts.SiteFacts.test_boot_limit_counts_utf8_bytes_including_final_newline": 14.6,
+    "test_release_receiver.People": 14.5,
+    "test_release_receiver.Data": 13.2,
+    "test_release_receiver.PowerCuts.test_a_release_that_fails_and_goes_back": 13.1,
+    "test_release_receiver.PowerCuts.test_a_breaking_release_that_fails": 13.0,
+    # Split PG mutations: 8 Switch-based (~13s), 3 Recovery-based (~10s), 3 pure-Python (~1.5s).
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_final_admission_check_skipped": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_plan_and_artifact_bindings_ignored": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_due_job_accepted_during_probe": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_opening_writers_recorded_safe_before_ack": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reversal_reuses_writer_epoch": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reversal_loses_acknowledged_rows": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_incompatible_reader_reopened": 13.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_reconnect_presents_old_epoch": 13.0,
+    "test_v33_cores.LearningTests": 11.0,
+    "test_v29_lifecycle.OpsTests": 10.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_post_base_wal_unchecked": 10.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_different_timeline_accepted": 10.0,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_replayed_payload_ignored": 10.0,
+    "test_phase2_adversarial": 9.2,
+    "test_v66_deep_production_gaps": 8.7,
+    "test_v61_spaces": 8.7,
+    "test_frontdoor_counts": 7.0,
+    "test_release_receiver.PowerCuts.test_a_first_release_that_creates_the_database": 6.9,
+    "test_v60_native_c11_v5": 6.6,
+    "test_v53_retention_audits": 6.3,
+    "test_site_facts.SiteFacts.test_native_facts_retain_parity_and_kernel_evidence": 5.9,
+    "test_release_receiver.PowerCuts.test_a_killed_process_at_every_phase": 5.9,
+    "test_site_facts.SiteFacts.test_wrong_domain_fails_even_in_canonical_json": 5.6,
     "test_release_receiver.Sources": 5.5,
-    "test_release_receiver.PowerCuts.test_a_breaking_release_that_fails": 5.5,
-    "test_pg_plan": 5.5,
-    "test_boundary": 5.5,
-    "test_v33_cores.ReadingTests": 5.0,
+    "test_v35_no_useless_work": 5.4,
+    "test_planted_bugs.PlantedBugs.test_every_bug_is_noticed": 5.3,
+    "test_pg_plan": 5.1,
     "test_v33_cores.ClaimTests": 5.0,
-    "test_planted_bugs.PlantedBugs.test_every_bug_is_noticed": 5.0,
-    "test_admission": 5.0,
-    "test_v28_claims": 5.0,
-    "test_planted_bugs.PlantedBugs.test_the_same_tests_pass_without_a_bug": 4.5,
-    "test_site_facts.SiteFacts.test_wrong_domain_fails_even_in_canonical_json": 4.0,
-    "test_v62_topology_seeds": 4.0,
-    "test_v30_tiering": 3.5,
-    "test_release_receiver.CommandLine": 3.5,
-    "test_v58_clones_dedupe_fixes": 3.5,
-    "test_v29_lifecycle.L2QuarantineTests": 3.5,
-    "test_v47_saves.Saves.": 2.0,
+    "test_release_receiver.CommandLine": 5.0,
+    "test_v30_tiering": 5.0,
+    "test_v28_claims": 4.9,
+    "test_v33_cores.ReadingTests": 4.9,
+    "test_v50_linux_keep_space": 4.8,
+    "test_v29_lifecycle.ScratchTests": 4.7,
+    "test_v29_lifecycle.TmpTests": 4.6,
+    "test_boundary": 4.5,
+    "test_planted_bugs.PlantedBugs.test_the_same_tests_pass_without_a_bug": 4.3,
+    "test_admission": 4.2,
+    "test_v58_clones_dedupe_fixes": 3.8,
+    "test_v26_mini_storage": 3.8,
+    "test_client_enroll": 3.7,
+    "test_production_box": 3.7,
+    "test_v59_v4_native_atlas_core": 3.7,
+    "test_v22_autopilot_fleet": 3.5,
+    "test_v27_guard": 3.2,
+    "test_planted_bugs.PlantedBugs.test_enroll_tests_pass_without_a_bug": 3.1,
+    "test_release_receiver.Sequence": 3.1,
+    "test_v30_engine": 2.9,
+    "test_site_facts.SiteFacts.test_check_never_starts_measurements": 2.9,
+    "test_v48_short_disk_tmp": 2.9,
+    "test_v27_capacity": 2.7,
+    "test_v49_rescue_sessions": 2.6,
+    "test_ephemeral_harness_tmpwatch": 2.5,
+    "test_turn_and_pool": 2.5,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_production_policy_accepts_cleanup_roots": 1.5,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_missing_object_version_defaulted": 1.5,
+    "test_planted_bugs.PlantedBugs.test_pg_mutation_sqlite_receiver_takes_cluster": 1.5,
+    "test_v47_saves.Saves.": 2.2,
     "test_release_receiver.PowerCuts.": 2.0,
+    "test_v51_share.Share.": 0.8,
+    "test_v40_finished_copies.Finished.": 0.7,
 }
 
 
-def _has_os_gate(decorators: list[ast.expr]) -> bool:
+def _os_gate(decorators: list[ast.expr]) -> str | None:
     for dec in decorators:
         ident = dec.id if isinstance(dec, ast.Name) else (dec.attr if isinstance(dec, ast.Attribute) else None)
         if ident in ("LINUX", "MAC"):
-            return True
-    return False
+            return ident
+    return None
+
+
+def _matches_current_os(gate: str | None) -> bool:
+    if gate is None:
+        return True
+    return (gate == "LINUX" and sys.platform == "linux") or (gate == "MAC" and sys.platform == "darwin")
 
 
 def units(path: pathlib.Path) -> list[str]:
@@ -166,12 +231,12 @@ def units(path: pathlib.Path) -> list[str]:
         if not methods:
             continue
         cls_unit = f"{name}.{c.name}"
-        if (cls_unit in SPLIT_METHODS and len(methods) >= 2
-                and not _has_os_gate(c.decorator_list)
-                and not any(_has_os_gate(f.decorator_list) for f in methods)):
-            out.extend(f"{cls_unit}.{f.name}" for f in methods)
-        else:
-            out.append(cls_unit)
+        if cls_unit in SPLIT_METHODS and not _os_gate(c.decorator_list):
+            eligible = [f for f in methods if _matches_current_os(_os_gate(f.decorator_list))]
+            if len(eligible) >= 2:
+                out.extend(f"{cls_unit}.{f.name}" for f in eligible)
+                continue
+        out.append(cls_unit)
     return out
 
 
@@ -183,7 +248,7 @@ def unit_weight(unit: str) -> float:
     for prefix, weight in table.items():
         if prefix.endswith(".") and key.startswith(prefix):
             return weight
-    return DEFAULT_WEIGHT
+    return DEFAULT_WEIGHT if sys.platform == "darwin" else LINUX_DEFAULT_WEIGHT
 
 
 def parse_shard(spec: str) -> tuple[int, int]:
