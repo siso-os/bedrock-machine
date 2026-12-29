@@ -12,13 +12,9 @@ env:
   TZ: UTC
   PYTHONDONTWRITEBYTECODE: '1'
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15-intel] # GitHub macOS arm64 pool starves; macos-15-intel retires 2027-11-29
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+  fast-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -71,13 +67,95 @@ jobs:
         run: python3 tests/run.py boundary
       - name: Check inspection, boot page and timing inputs byte for byte
         run: python3 -B bin/emit-site-facts.py --check
+  test:
+    needs: fast-checks
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel] # GitHub macOS arm64 pool starves; macos-15-intel retires 2027-11-29
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Resolve Linux package cache key
+        id: linux-meta
+        if: runner.os == 'Linux'
+        run: |
+          os_id="$(awk -F= '/^(ID|VERSION_ID)=/{gsub(/"/, "", $2); v[$1]=$2} END{printf "%s-%s\n", v["ID"], v["VERSION_ID"]}' /etc/os-release)"
+          test -n "$os_id"
+          echo "os_id=${os_id}" >> "$GITHUB_OUTPUT"
+      - name: Cache Linux package archives
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-archives
+          key: apt-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.linux-meta.outputs.os_id }}-v1
       - name: Btrfs, restic and distribution PostgreSQL tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends restic btrfs-progs postgresql postgresql-client
-          pg_bin="$(find /usr/lib/postgresql -path '*/bin/initdb' -executable -printf '%h\n' | sort -V | tail -n 1)"
-          test -x "$pg_bin/initdb"
+          deb_cache="$RUNNER_TEMP/apt-archives"
+          mkdir -p "$deb_cache/partial"
+          find_pg_bin() {
+            local d tool ok
+            [ -d /usr/lib/postgresql ] || return 0
+            while IFS= read -r d; do
+              [ -n "$d" ] || continue
+              ok=1
+              for tool in initdb postgres pg_ctl pg_dump pg_restore pg_basebackup pg_verifybackup pg_waldump psql; do
+                if [ ! -x "$d/$tool" ]; then
+                  ok=0
+                  break
+                fi
+              done
+              if [ "$ok" -eq 1 ]; then
+                printf '%s\n' "$d"
+              fi
+            done < <(find /usr/lib/postgresql -path '*/bin/initdb' -executable -printf '%h\n' | sort -V) | tail -n 1
+          }
+          missing_pkgs() {
+            local pkgs=()
+            command -v restic >/dev/null 2>&1 || pkgs+=(restic)
+            command -v mkfs.btrfs >/dev/null 2>&1 || pkgs+=(btrfs-progs)
+            [ -n "$(find_pg_bin)" ] || pkgs+=(postgresql postgresql-client)
+            if [ "${#pkgs[@]}" -gt 0 ]; then
+              printf '%s\n' "${pkgs[@]}"
+            fi
+          }
+          mapfile -t pkgs < <(missing_pkgs)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            shopt -s nullglob
+            cached_debs=("$deb_cache"/*.deb)
+            shopt -u nullglob
+            dpkg_ok=0
+            if [ "${#cached_debs[@]}" -gt 0 ]; then
+              if sudo dpkg -i --skip-same-version "${cached_debs[@]}"; then
+                dpkg_ok=1
+                mapfile -t pkgs < <(missing_pkgs)
+              fi
+            fi
+            if [ "$dpkg_ok" -eq 0 ] || [ "${#pkgs[@]}" -gt 0 ]; then
+              sudo apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq --no-install-recommends \
+                -o APT::Keep-Downloaded-Packages=true \
+                -o Dir::Cache::Archives="$deb_cache" \
+                "${pkgs[@]}"
+              sudo chown -R "$USER" "$deb_cache"
+            fi
+          fi
+          rm -rf "$deb_cache/partial" "$deb_cache/lock"
+          command -v restic >/dev/null
+          restic version
+          command -v mkfs.btrfs >/dev/null
+          pg_bin="$(find_pg_bin)"
+          test -n "$pg_bin"
+          for tool in initdb postgres pg_ctl pg_dump pg_restore pg_basebackup pg_verifybackup pg_waldump psql; do
+            test -x "$pg_bin/$tool"
+          done
           "$pg_bin/initdb" --version
           echo "$pg_bin" >> "$GITHUB_PATH"
           truncate -s 8G "$RUNNER_TEMP/disk.img"
