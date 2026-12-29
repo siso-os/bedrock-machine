@@ -61,6 +61,8 @@ SKIP_GLOBS = (
 CHROMIUM_GLOB = "org.chromium.*"
 AGE_GATES_H = {"cache": 12.0, "spool": 4.0, "fixture": 4.0, "ephemeral_harness": 0.5, "temp": 24.0}
 PRESSURE_GATES_H = {"cache": 1.0, "spool": 2.0, "fixture": 2.0, "ephemeral_harness": 0.25, "temp": 24.0}
+# Built-in tmpfs RAM-leak prefixes (30m ephemeral_harness age gate, fail-closed on live processes/PIDs/symlinks).
+TMPFS_RAM_LEAK_PREFIXES = ("os-ci-", "agency-os-pg16-", "ci-trace-")
 PERSISTENT_GATE_H = 72.0
 # A disk below its floor: a persistent root waits as long as a system one does otherwise, and there a day becomes 6 hours.
 SHORT_GATES_H = {**AGE_GATES_H, "cache": 4.0, "temp": 6.0}
@@ -290,6 +292,39 @@ def _self_proc_maps_paths(prefixes: tuple[str, ...]) -> set[str]:
     return found
 
 
+def _proc_cmdline_paths(prefixes: tuple[str, ...], proc_root: str = "/proc") -> set[str]:
+    """Paths under `prefixes` referenced in any other live process's `<proc_root>/<pid>/cmdline`."""
+    found: set[str] = set()
+    if not prefixes or not os.path.isdir(proc_root):
+        return found
+    self_pid = str(os.getpid())
+    for cmdline in glob.glob(os.path.join(proc_root, "[0-9]*", "cmdline")):
+        if os.path.basename(os.path.dirname(cmdline)) == self_pid:
+            continue
+        try:
+            with open(cmdline, "rb") as fh:
+                raw = fh.read(65536)
+        except OSError:
+            continue
+        if not raw:
+            continue
+        for arg in raw.decode("utf-8", errors="ignore").split("\x00"):
+            if not arg:
+                continue
+            for pref in prefixes:
+                idx = arg.find(pref)
+                while idx != -1:
+                    end = idx
+                    n = len(arg)
+                    while end < n and arg[end] not in " \t\r\n\"'`,;|&()<>":
+                        end += 1
+                    cand = arg[idx:end].rstrip("/")
+                    if cand:
+                        found.add(cand)
+                    idx = arg.find(pref, end)
+    return found
+
+
 def _collect_live_bundle(prefixes: tuple[str, ...]) -> tuple[set[str], bool, bool | None]:
     """Return `(paths, ok, browser_running_or_none)` using C11 native_live_procs first, with Python fallback."""
     if discover_live_proc_paths is _SCANNER_DISCOVER_LIVE:
@@ -302,7 +337,7 @@ def _collect_live_bundle(prefixes: tuple[str, ...]) -> tuple[set[str], bool, boo
                     include_fds=True,
                     include_maps=True,
                     map_prefixes=prefixes,
-                    include_argv=is_darwin,
+                    include_argv=True,
                     include_browsers=True,
                     exclude_self_pid=os.getpid(),
                     budget_ms=4000 if is_darwin else 2500,
@@ -326,7 +361,8 @@ def _collect_live_bundle(prefixes: tuple[str, ...]) -> tuple[set[str], bool, boo
 
     if os.path.isdir("/proc"):
         maps = _proc_maps_paths(prefixes)
-        return (discover_live_proc_paths() | (maps or set()), maps is not None, None)
+        argv_paths = _proc_cmdline_paths(prefixes)
+        return (discover_live_proc_paths() | (maps or set()) | argv_paths, maps is not None, None)
     if platform.system() == "Darwin" and discover_live_proc_paths is _SCANNER_DISCOVER_LIVE:
         lsof = shutil.which("lsof") or "/usr/sbin/lsof"
         try:
@@ -448,7 +484,11 @@ def _harness_owner_or_pg_alive(
             if marker not in fnames:
                 continue
             try:
-                with open(os.path.join(cur, marker), "r", encoding="utf-8", errors="ignore") as fh:
+                mfd = os.open(
+                    os.path.join(cur, marker),
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                )
+                with os.fdopen(mfd, "r", encoding="utf-8", errors="ignore") as fh:
                     first = fh.readline().strip()
                 if first.isdigit() and _pid_alive(int(first)):
                     return True
@@ -477,6 +517,9 @@ def classify_entry(name: str, policy: Policy) -> str | None:
             return "spool"
     for prefix in policy.tmp_class_patterns("ephemeral_harness"):
         if name.startswith(prefix) and len(name) > len(prefix) and _random_suffix(name[len(prefix):]):
+            return "ephemeral_harness"
+    for prefix in TMPFS_RAM_LEAK_PREFIXES:
+        if name.startswith(prefix) and len(name) > len(prefix):
             return "ephemeral_harness"
     for prefix in policy.tmp_class_patterns("fixture"):
         if name.startswith(prefix) and len(name) > len(prefix) and _random_suffix(name[len(prefix):]):
@@ -1017,6 +1060,16 @@ def sweep_tmp(
             if cls is None:
                 _hold(path, "unknown-class")
                 continue
+            if stat_mod.S_ISLNK(st.st_mode):
+                try:
+                    target_real = os.path.realpath(path)
+                except OSError:
+                    _hold(path, "symlink-outside-root", 0)
+                    continue
+                root_prefix = real_root.rstrip(os.sep) + os.sep
+                if not target_real.startswith(root_prefix):
+                    _hold(path, "symlink-outside-root", 0)
+                    continue
             if (now - st.st_mtime) / 3600.0 < gates[cls]:
                 _hold(path, f"age-gate:{cls}<{gates[cls]:g}h")
                 continue
@@ -1097,7 +1150,7 @@ def sweep_tmp(
 
             if use_native_entry and nent is not None:
                 if cls == "ephemeral_harness" and nent.get("live_pid_marker"):
-                    _hold(path, "live-owner-or-pg")
+                    _hold(path, "live-process")
                     continue
                 nh = nent.get("hold") or None
                 if nh is None and nent.get("loose_files_capped") and not preview and cls not in ("cache", "ephemeral_harness", ORPHAN):
@@ -1114,7 +1167,7 @@ def sweep_tmp(
                 }
             else:
                 if cls == "ephemeral_harness" and _harness_owner_or_pg_alive(path, deadline=deadline):
-                    _hold(path, "live-owner-or-pg")
+                    _hold(path, "live-process")
                     continue
                 insp = inspect_tmp_entry(
                     path,
