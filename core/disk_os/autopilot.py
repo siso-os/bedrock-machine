@@ -6,6 +6,7 @@ import ctypes
 import fnmatch
 import glob
 import json
+import math
 import os
 import platform
 import re
@@ -895,21 +896,25 @@ def prune_versioned_caches(
     dry_run: bool = True,
     budget_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Keep the newest `keep` direct child dirs (or files when `allow_files=True`) under each `policy.cache_keep_latest` root."""
+    """Keep the newest `keep` (and optional `max_mib` byte-budget) direct children under each `cache_keep_latest` root."""
     deadline = time.monotonic() + max(0.0, budget_s)
     now = time.time()
     my_uid = os.getuid()
     removed: list[dict[str, Any]] = []
+    removed_count = 0
     kept: list[dict[str, Any]] = []
+    kept_count = 0
     skipped: list[dict[str, str]] = []
     skipped_reasons: dict[str, int] = {}
     reclaimed = 0
     truncated = False
+    sacred_dot_names = frozenset(n for n in DEFAULT_SACRED_BASENAMES if n.startswith("."))
 
     def _skip(path: str, reason: str) -> None:
         key = reason.split(":", 1)[0]
         skipped_reasons[key] = skipped_reasons.get(key, 0) + 1
-        skipped.append({"path": path, "reason": reason})
+        if len(skipped) < 50:
+            skipped.append({"path": path, "reason": reason})
 
     if not policy.cache_keep_latest:
         return {
@@ -966,6 +971,18 @@ def prune_versioned_caches(
         allow_git_cache = rule.get("allow_git_cache", False)
         allow_files = rule.get("allow_files", False)
         min_age_hours = float(rule.get("min_age_hours", 0.0) or 0.0)
+        raw_max_mib = rule.get("max_mib")
+        max_bytes: int | None = None
+        if raw_max_mib is not None:
+            if (
+                isinstance(raw_max_mib, bool)
+                or not isinstance(raw_max_mib, (int, float))
+                or not math.isfinite(float(raw_max_mib))
+                or float(raw_max_mib) <= 0
+            ):
+                _skip(str(raw_root or ""), "invalid-entry")
+                continue
+            max_bytes = int(float(raw_max_mib) * 1024 * 1024)
         raw_pin_dirs = rule.get("pin_symlink_dirs")
         match_glob = rule.get("match_glob")
         raw_pin_names = rule.get("pin_names")
@@ -978,7 +995,7 @@ def prune_versioned_caches(
             not isinstance(raw_root, str)
             or not raw_root.strip()
             or type(keep) is not int
-            or keep < 1
+            or (keep < 0 if max_bytes is not None else keep < 1)
             or not isinstance(skip_open, bool)
             or not isinstance(allow_git_cache, bool)
             or not isinstance(allow_files, bool)
@@ -1006,22 +1023,46 @@ def prune_versioned_caches(
         except OSError:
             continue
 
+        root_prefix = real_root + os.sep
+        root_sacred = [s for s in policy.sacred_paths if s.startswith(root_prefix)]
+        root_in_primary = any(real_root == p or real_root.startswith(p + os.sep) for p in policy.primary_repo_roots)
+        fast_l0_check = not root_sacred and not root_in_primary
+
+        def _scope_leases(lease_set: set[str] | None) -> tuple[bool, list[str]]:
+            if store is None:
+                return (False, [])
+            if lease_set is None:
+                return (True, [])
+            hits = [
+                lp for lp in lease_set
+                if real_root == lp or real_root.startswith(lp + os.sep) or lp.startswith(root_prefix)
+            ]
+            return (bool(hits), hits)
+
+        root_has_lease, root_leased = _scope_leases(leased)
+        root_service_refs = [sp for sp in service_refs if sp.startswith(root_prefix)]
+        root_service_set = set(root_service_refs)
+        root_live_refs = [lp for lp in live_now if lp.startswith(root_prefix)]
+        root_live_set = set(root_live_refs)
+
         pin_dirs = raw_pin_dirs if isinstance(raw_pin_dirs, list) else (
             [os.path.expanduser("~/.local/bin")] if allow_files else []
         )
         pinned_targets = _collect_pinned_symlink_targets(pin_dirs) if pin_dirs else set()
         age_cutoff = now - min_age_hours * 3600.0 if min_age_hours > 0 else None
 
-        eligible: list[tuple[float, str, str, os.stat_result, int, bool]] = []
-        for entry in entries:
-            if time.monotonic() > deadline:
+        # Tuple: (mtime, name, real_cand, stat_result, logical_bytes, budget_bytes, is_dir)
+        eligible: list[tuple[float, str, str, os.stat_result, int, int, bool]] = []
+        for idx_entry, entry in enumerate(entries):
+            if (idx_entry & 255) == 0 and time.monotonic() > deadline:
                 truncated = True
                 break
+            ename = entry.name
             cand = entry.path
-            real_cand = os.path.join(real_root, entry.name)
-            if isinstance(match_glob, str) and match_glob and not fnmatch.fnmatchcase(entry.name, match_glob):
+            real_cand = root_prefix + ename
+            if isinstance(match_glob, str) and match_glob and not fnmatch.fnmatchcase(ename, match_glob):
                 continue
-            if pin_names and any(fnmatch.fnmatchcase(entry.name, pat) for pat in pin_names):
+            if pin_names and any(fnmatch.fnmatchcase(ename, pat) for pat in pin_names):
                 _skip(cand, "name-pinned")
                 continue
             try:
@@ -1042,25 +1083,49 @@ def prune_versioned_caches(
             if est.st_dev != root_st.st_dev or (is_dir and os.path.ismount(cand)):
                 _skip(cand, "mountpoint-or-xdev")
                 continue
-            if policy.classify(real_cand)[0] == "L0":
+            if fast_l0_check:
+                if ename in sacred_dot_names:
+                    _skip(cand, "sacred-L0")
+                    continue
+            elif policy.classify(real_cand)[0] == "L0":
                 _skip(cand, "sacred-L0")
                 continue
-            if real_cand in pinned_targets:
+            if pinned_targets and real_cand in pinned_targets:
                 _skip(cand, "symlink-pinned")
                 continue
-            if store is not None and (leased is None or any(real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep) for lp in leased)) and store.active_owners_for_path(real_cand):
-                _skip(cand, "active-lease")
-                continue
+            if root_has_lease:
+                assert store is not None
+                if (
+                    not root_leased
+                    or any(
+                        real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep)
+                        for lp in root_leased
+                    )
+                ) and store.active_owners_for_path(real_cand):
+                    _skip(cand, "active-lease")
+                    continue
             if skip_open:
                 if not live_ok:
                     _skip(cand, "live-probe-unavailable")
                     continue
-                if any(sp == real_cand or sp.startswith(real_cand + os.sep) for sp in service_refs):
-                    _skip(cand, "service-referenced")
-                    continue
-                if any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
-                    _skip(cand, "live-process")
-                    continue
+                if is_reg:
+                    if real_cand in root_service_set:
+                        _skip(cand, "service-referenced")
+                        continue
+                    if real_cand in root_live_set:
+                        _skip(cand, "live-process")
+                        continue
+                else:
+                    if root_service_refs and any(
+                        sp == real_cand or sp.startswith(real_cand + os.sep) for sp in root_service_refs
+                    ):
+                        _skip(cand, "service-referenced")
+                        continue
+                    if root_live_refs and any(
+                        lp == real_cand or lp.startswith(real_cand + os.sep) for lp in root_live_refs
+                    ):
+                        _skip(cand, "live-process")
+                        continue
             if is_dir:
                 safe, why, sz = _versioned_cache_dir_is_safe(
                     cand,
@@ -1075,47 +1140,95 @@ def prune_versioned_caches(
                         break
                     _skip(cand, why)
                     continue
+                budget_sz = sz
             else:
-                if is_sensitive_filename(entry.name):
-                    _skip(cand, f"sensitive-file:{entry.name}")
+                if is_sensitive_filename(ename):
+                    _skip(cand, f"sensitive-file:{ename}")
                     continue
                 sz = est.st_size
-            eligible.append((est.st_mtime, entry.name, real_cand, est, sz, is_dir))
+                budget_sz = max(sz, int(getattr(est, "st_blocks", 0)) * 512)
+            eligible.append((est.st_mtime, ename, real_cand, est, sz, budget_sz, is_dir))
 
         eligible.sort(key=lambda row: (row[0], row[1]), reverse=True)
-        for mtime, name, real_cand, _est, sz, _is_dir in eligible[:keep]:
-            kept.append({"path": real_cand, "bytes": sz, "mtime": mtime})
+        if max_bytes is None:
+            kept_rows = eligible[:keep]
+            evict_rows = eligible[keep:]
+        else:
+            kept_rows = []
+            evict_rows = []
+            kept_bytes = 0
+            budget_full = False
+            for idx_row, row in enumerate(eligible):
+                bsz = row[5]
+                if idx_row < keep:
+                    kept_rows.append(row)
+                    kept_bytes += bsz
+                elif not budget_full and kept_bytes + bsz <= max_bytes:
+                    kept_rows.append(row)
+                    kept_bytes += bsz
+                else:
+                    budget_full = True
+                    evict_rows.append(row)
+            # Evict oldest entries first so partial/budgeted runs always reclaim the stalest files first.
+            evict_rows.reverse()
 
-        root_removed_paths: list[str] = []
+        for mtime, _name, real_cand, _est, sz, _bsz, _is_dir in kept_rows:
+            kept_count += 1
+            if len(kept) < 50:
+                kept.append({"path": real_cand, "bytes": sz, "mtime": mtime})
+
+        root_removed_count = 0
+        root_removed_sample: list[str] = []
         root_removed_bytes = 0
         rfd: int | None = None
-        if not dry_run and any(not row[5] for row in eligible[keep:]):
+        if not dry_run and any(not row[6] for row in evict_rows):
             try:
                 rfd = os.open(real_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
             except OSError as exc:
                 _skip(real_root, f"open-root-failed:{exc}")
                 continue
         try:
-            for mtime, name, real_cand, est, sz, is_dir in eligible[keep:]:
-                if time.monotonic() > deadline:
+            for idx_evict, (mtime, name, real_cand, est, sz, _bsz, is_dir) in enumerate(evict_rows):
+                if (idx_evict & 255) == 0 and time.monotonic() > deadline:
                     truncated = True
                     break
                 if age_cutoff is not None and mtime > age_cutoff:
                     _skip(real_cand, "too-new")
                     continue
                 if not dry_run:
-                    if skip_open and (time.monotonic() - live_ts) >= 1.0:
-                        live_now, live_ok = collect_live_and_mapped_paths(open_roots)
+                    if (skip_open or store is not None) and (idx_evict & 63) == 0 and (time.monotonic() - live_ts) >= 1.0:
+                        if skip_open:
+                            live_now, live_ok = collect_live_and_mapped_paths(open_roots)
+                            root_live_refs = [lp for lp in live_now if lp.startswith(root_prefix)]
+                            root_live_set = set(root_live_refs)
+                        if store is not None and hasattr(store, "active_paths"):
+                            leased = store.active_paths()
+                            root_has_lease, root_leased = _scope_leases(leased)
                         live_ts = time.monotonic()
                     if skip_open and not live_ok:
                         _skip(real_cand, "live-probe-unavailable")
                         continue
-                    if skip_open and any(lp == real_cand or lp.startswith(real_cand + os.sep) for lp in live_now):
-                        _skip(real_cand, "live-process")
-                        continue
-                    if store is not None and store.active_owners_for_path(real_cand):
-                        _skip(real_cand, "active-lease")
-                        continue
+                    if skip_open:
+                        if not is_dir:
+                            if real_cand in root_live_set:
+                                _skip(real_cand, "live-process")
+                                continue
+                        elif root_live_refs and any(
+                            lp == real_cand or lp.startswith(real_cand + os.sep) for lp in root_live_refs
+                        ):
+                            _skip(real_cand, "live-process")
+                            continue
+                    if root_has_lease:
+                        assert store is not None
+                        if (
+                            not root_leased
+                            or any(
+                                real_cand == lp or real_cand.startswith(lp + os.sep) or lp.startswith(real_cand + os.sep)
+                                for lp in root_leased
+                            )
+                        ) and store.active_owners_for_path(real_cand):
+                            _skip(real_cand, "active-lease")
+                            continue
                     try:
                         if is_dir:
                             safe_rmdir_beneath(real_root, name, root_st.st_dev, est.st_ino)
@@ -1128,38 +1241,50 @@ def prune_versioned_caches(
                     except (OSError, FsOpError) as exc:
                         _skip(real_cand, f"rmdir-failed:{exc}")
                         continue
-                    root_removed_paths.append(real_cand)
+                    root_removed_count += 1
+                    if len(root_removed_sample) < 10:
+                        root_removed_sample.append(real_cand)
                     root_removed_bytes += sz
                 reclaimed += sz
-                removed.append({"path": real_cand, "bytes": sz, "mtime": mtime})
+                removed_count += 1
+                if len(removed) < 50:
+                    removed.append({"path": real_cand, "bytes": sz, "mtime": mtime})
         finally:
             if rfd is not None:
                 os.close(rfd)
 
-        if not dry_run and root_removed_paths and store is not None:
+        if not dry_run and root_removed_count and store is not None:
+            proof_rule: dict[str, Any] = {
+                "check": "cache-keep-latest",
+                "root": real_root,
+                "keep": keep,
+                "skip_open": skip_open,
+                "allow_files": allow_files,
+            }
+            if max_bytes is not None:
+                proof_rule["max_mib"] = float(raw_max_mib)
             store.record_receipt(
                 tenant=_infer_tenant_label(real_root),
                 action="PRUNE_VERSIONED_CACHE",
                 level="L1",
-                path=root_removed_paths[0] if len(root_removed_paths) == 1 else real_root,
+                path=root_removed_sample[0] if root_removed_count == 1 else real_root,
                 dest_kind="dropped-versioned-cache",
                 dest_ref=real_root,
                 proofs=[
-                    {"check": "cache-keep-latest", "root": real_root, "keep": keep, "skip_open": skip_open,
-                     "allow_files": allow_files},
-                    {"check": "zero-git-sensitive-mount-L0", "count": len(root_removed_paths),
-                     "bytes": root_removed_bytes, "sample": root_removed_paths[:10]},
+                    proof_rule,
+                    {"check": "zero-git-sensitive-mount-L0", "count": root_removed_count,
+                     "bytes": root_removed_bytes, "sample": root_removed_sample},
                 ],
             )
 
     return {
         "dry_run": dry_run,
-        "removed_count": len(removed),
-        "kept_count": len(kept),
+        "removed_count": removed_count,
+        "kept_count": kept_count,
         "reclaimed_bytes": reclaimed,
-        "removed": removed[:50],
-        "kept": kept[:50],
-        "skipped": skipped[:50],
+        "removed": removed,
+        "kept": kept,
+        "skipped": skipped,
         "skipped_reasons": skipped_reasons,
         "truncated": truncated,
     }

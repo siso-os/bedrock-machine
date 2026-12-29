@@ -86,13 +86,13 @@
   },
   "timings": {
     "receipt_path": "docs/receipts/machine-timings.json",
-    "platform": "linux/x86_64",
+    "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 1118.95,
-      "client_health_collect_ms": 267.7,
-      "release_receive_status_ms": 207.0,
-      "disk_doctor_sandbox_ms": 1548.7
+      "quarantine_undo_ms": 16.99,
+      "client_health_collect_ms": 97.0,
+      "release_receive_status_ms": 84.1,
+      "disk_doctor_sandbox_ms": 1240.0
     }
   },
   "packages": [
@@ -100,7 +100,7 @@
       "name": "disk-os",
       "path": "core/disk_os",
       "files": 64,
-      "lines": 37995
+      "lines": 38364
     },
     {
       "name": "release-receiver",

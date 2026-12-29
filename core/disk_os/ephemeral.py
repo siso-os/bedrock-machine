@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import json
 import os
 import shutil
 import stat
@@ -69,6 +70,98 @@ HIBERNATABLE_SESSION_BULK_DIRS = frozenset(
 )
 MIN_HELD_BULK_BYTES = 1024 * 1024  # 1 MiB minimum before hibernating a held session's bulk cache dir.
 DEFAULT_EPHEMERAL_BUDGET_S = 45.0
+EPHEMERAL_HELD_CACHE_TTL_S = 24.0 * 3600.0
+EPHEMERAL_HELD_CACHE_FILENAME = "ephemeral-held-cache.json"
+_CACHEABLE_HOLD_PREFIXES = ("sensitive-file:", "large-files-nowhere-else:")
+_CACHEABLE_HOLD_SUFFIXES = ("(rescue-over-cap)",)
+
+
+def _is_cacheable_hold(reason: str) -> bool:
+    """True only for deterministic non-transient holds safe to memoize for 24h keyed on session mtime signature."""
+    return reason.startswith(_CACHEABLE_HOLD_PREFIXES) or reason.endswith(_CACHEABLE_HOLD_SUFFIXES)
+
+
+def _held_cache_path(store: LeaseStore | None) -> str | None:
+    db_path = getattr(store, "db_path", None) if store is not None else None
+    if not isinstance(db_path, str) or not db_path:
+        return None
+    return os.path.join(os.path.dirname(db_path), EPHEMERAL_HELD_CACHE_FILENAME)
+
+
+def _session_mtime_sig(real: str, st: os.stat_result) -> list[int] | None:
+    """Fast depth-2 mtime signature (skipping bulk/.git dirs, capped at 128 subdirs) to detect edits inside held sessions."""
+    max_mtime_ns = int(st.st_mtime_ns)
+    count = 0
+    subdirs = 0
+    try:
+        with os.scandir(real) as it1:
+            for e1 in it1:
+                count += 1
+                st1 = e1.stat(follow_symlinks=False)
+                if st1.st_mtime_ns > max_mtime_ns:
+                    max_mtime_ns = int(st1.st_mtime_ns)
+                if stat.S_ISDIR(st1.st_mode) and e1.name not in BULK_DIRS:
+                    subdirs += 1
+                    if subdirs > 128:
+                        return None
+                    with os.scandir(e1.path) as it2:
+                        for e2 in it2:
+                            count += 1
+                            st2 = e2.stat(follow_symlinks=False)
+                            if st2.st_mtime_ns > max_mtime_ns:
+                                max_mtime_ns = int(st2.st_mtime_ns)
+    except OSError:
+        return None
+    return [int(st.st_mtime_ns), count, max_mtime_ns]
+
+
+def _load_held_cache(cache_path: str | None, now: float) -> dict[str, dict[str, Any]]:
+    if not cache_path or os.path.islink(cache_path) or not os.path.isfile(cache_path):
+        return {}
+    try:
+        with open(cache_path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("entries"), dict):
+        return {}
+    valid: dict[str, dict[str, Any]] = {}
+    for k, v in raw["entries"].items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        ts = v.get("ts")
+        reason = v.get("reason")
+        sig = v.get("sig")
+        if (
+            isinstance(ts, (int, float))
+            and not isinstance(ts, bool)
+            and (now - float(ts)) < EPHEMERAL_HELD_CACHE_TTL_S
+            and (now - float(ts)) >= -60.0
+            and isinstance(reason, str)
+            and _is_cacheable_hold(reason)
+            and isinstance(sig, list)
+            and len(sig) == 3
+            and all(type(x) is int for x in sig)
+        ):
+            valid[k] = {"ts": float(ts), "reason": reason, "sig": sig}
+    return valid
+
+
+def _save_held_cache(cache_path: str | None, entries: dict[str, dict[str, Any]]) -> None:
+    if not cache_path:
+        return
+    parent = os.path.dirname(cache_path)
+    if not os.path.isdir(parent):
+        return
+    tmp = f"{cache_path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "entries": entries}, fh, separators=(",", ":"))
+        os.replace(tmp, cache_path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
 
 
 def _is_bare_git_repo(path: str) -> bool:
@@ -487,26 +580,56 @@ def _rescue(session: str, st: os.stat_result, policy: Policy, live: dict[str, An
     return {**scratch.rescue_and_verify(session, proofs, found["loose"], dest, cap), "bytes": found["bytes"]}
 
 
+def _interleave(buckets: list[list[str]]) -> list[str]:
+    out: list[str] = []
+    idx = 0
+    while True:
+        added = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                out.append(bucket[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return out
+
+
 def discover_sessions(policy: Policy) -> list[str]:
-    sessions: list[str] = []
+    """Discover sessions across `ephemeral_roots`: oldest-first per container, interleaved per pattern so no root starves another."""
     # INV-24 takes precedence over L1 ephemeral reaping: any container declared in `scratch_roots`
     # gets rescue-pack + 72h quarantine + unbacked-HOLD instead of direct L1 deletion.
     scratch_real = {os.path.realpath(r) for r in policy.scratch_roots}
+    seen_containers: set[str] = set()
+    pattern_buckets: list[list[str]] = []
     for pattern in policy.ephemeral_roots:
+        container_buckets: list[list[str]] = []
         for container in sorted(glob.glob(pattern)):
             if os.path.islink(container) or not os.path.isdir(container):
                 continue
-            if os.path.realpath(container) in scratch_real:
+            real_container = os.path.realpath(container)
+            if real_container in scratch_real or real_container in seen_containers:
                 continue
+            seen_containers.add(real_container)
             try:
                 entries = list(os.scandir(container))
             except OSError:
                 continue
+            rows: list[tuple[float, str, str]] = []
             for entry in entries:
                 if entry.name in RESERVED_CHILDREN or not entry.is_dir(follow_symlinks=False):
                     continue
-                sessions.append(entry.path)
-    return sessions
+                try:
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    mtime = float("inf")
+                rows.append((mtime, entry.name, entry.path))
+            if rows:
+                rows.sort(key=lambda r: (r[0], r[1]))
+                container_buckets.append([r[2] for r in rows])
+        if container_buckets:
+            pattern_buckets.append(_interleave(container_buckets))
+    return _interleave(pattern_buckets)
 
 
 def prune_ephemeral_sessions(
@@ -526,18 +649,24 @@ def prune_ephemeral_sessions(
             "pruned": [],
             "held": [],
             "held_count": 0,
+            "cached_held_skips": 0,
             "hibernated_bulk_count": 0,
             "hibernated_bulk_bytes": 0,
             "hibernated_bulk": [],
             "truncated": False,
         }
-    cutoff = time.time() - min_idle_hours * 3600.0
+    now = time.time()
+    cutoff = now - min_idle_hours * 3600.0
     deadline = (time.monotonic() + budget_s) if (budget_s is not None and budget_s > 0) else None
     my_uid = os.getuid()
     service_refs = discover_service_referenced_paths()
     live = discover_live_proc_paths()
     live_refreshed_at = time.monotonic()
     leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
+    cache_path = _held_cache_path(store)
+    held_cache = _load_held_cache(cache_path, now)
+    cache_dirty = False
+    cached_held_skips = 0
     pruned: list[dict[str, Any]] = []
     held: list[dict[str, str]] = []
     hibernated_bulk: list[dict[str, Any]] = []
@@ -578,6 +707,16 @@ def prune_ephemeral_sessions(
             held.append({"path": session, "reason": "active-lease"})
             continue
 
+        cached_entry = held_cache.get(real)
+        if cached_entry is not None:
+            sig_now = _session_mtime_sig(real, st)
+            if sig_now is not None and sig_now == cached_entry["sig"]:
+                cached_held_skips += 1
+                held.append({"path": session, "reason": cached_entry["reason"]})
+                continue
+            held_cache.pop(real, None)
+            cache_dirty = True
+
         hold, size, notes = _inspect_session(real, st.st_dev, cutoff, deadline=deadline)
         if hold == "budget-exceeded":
             truncated = True
@@ -614,6 +753,15 @@ def prune_ephemeral_sessions(
                     hibernated_bulk_bytes += hb_bytes
                     reclaimed += hb_bytes
                     hibernated_bulk.extend(hb_items)
+            if not dry_run and _is_cacheable_hold(hold):
+                try:
+                    post_st = os.lstat(real)
+                    post_sig = _session_mtime_sig(real, post_st)
+                except OSError:
+                    post_sig = None
+                if post_sig is not None:
+                    held_cache[real] = {"ts": now, "reason": hold, "sig": post_sig}
+                    cache_dirty = True
             held.append({"path": session, "reason": hold})
             continue
 
@@ -633,6 +781,8 @@ def prune_ephemeral_sessions(
             except (OSError, FsOpError, tarfile.TarError) as exc:
                 held.append({"path": session, "reason": f"reap-failed:{exc}"})
                 continue
+            if held_cache.pop(real, None) is not None:
+                cache_dirty = True
             store.record_receipt(
                 tenant="default",
                 action="REAP_EPHEMERAL_SESSION",
@@ -651,6 +801,11 @@ def prune_ephemeral_sessions(
         reclaimed += size
         pruned.append({"path": session, "bytes": size, "notes": len(notes), "kept": kept, "rescued": rescued})
 
+    if not dry_run and cache_dirty:
+        live_sessions = {os.path.realpath(s) for s in sessions}
+        pruned_cache = {k: v for k, v in held_cache.items() if k in live_sessions or os.path.isdir(k)}
+        _save_held_cache(cache_path, pruned_cache)
+
     return {
         "dry_run": dry_run,
         "pruned_count": len(pruned),
@@ -658,6 +813,7 @@ def prune_ephemeral_sessions(
         "pruned": pruned[:50],
         "held": held[:50],
         "held_count": len(held),
+        "cached_held_skips": cached_held_skips,
         "hibernated_bulk_count": len(hibernated_bulk),
         "hibernated_bulk_bytes": hibernated_bulk_bytes,
         "hibernated_bulk": hibernated_bulk[:50],
