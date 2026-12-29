@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Installed releases need the same allowlist even without a Git checkout.
 _MODULES = """
-__init__ apfs archive atlas autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset cow_invariants
+__init__ apfs archive atlas autonomic autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset cow_invariants
 dedupe disk_mcp doctor_fix dup_repos ephemeral expiry_inventory fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs policy production_box
 pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces sre_guards sre_live_collect telemetry
@@ -29,7 +29,7 @@ _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
 PUBLIC_FILES = (
-    "bin/born", "bin/siso-alert-doctor", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-machine-doctor",
+    "bin/born", "bin/siso-alert-doctor", "bin/siso-autonomic", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-machine-doctor",
     "bin/siso-release-receive", "bin/siso-vault-serve",
     "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
