@@ -150,13 +150,72 @@ def enroll_outcome(bug) -> str:
         return ("passed" if run.returncode == 0 else "failed") if ran else run.stderr[-600:]
 
 
-class PlantedBugs(unittest.TestCase):
-    def test_postgres_guards_catch_each_mutation(self):
-        with ThreadPoolExecutor(2) as pool:
-            for bug, got in zip(PG_BUGS, pool.map(pg_outcome, PG_BUGS)):
-                with self.subTest(bug[0]):
-                    self.assertEqual(got, "failed")
+_PG_BUGS_BY_DESC = {bug[0]: bug for bug in PG_BUGS}
+_PG_MUTATION_TESTS = {
+    "test_pg_mutation_production_policy_accepts_cleanup_roots": "a production policy accepts cleanup roots",
+    "test_pg_mutation_final_admission_check_skipped": "the final admission check is skipped",
+    "test_pg_mutation_post_base_wal_unchecked": "post-base WAL goes unchecked",
+    "test_pg_mutation_different_timeline_accepted": "a different timeline is accepted",
+    "test_pg_mutation_missing_object_version_defaulted": "a missing object version is silently defaulted",
+    "test_pg_mutation_replayed_payload_ignored": "the replayed payload is ignored",
+    "test_pg_mutation_sqlite_receiver_takes_cluster": "the SQLite receiver takes a cluster",
+    "test_pg_mutation_plan_and_artifact_bindings_ignored": "plan and artifact bindings are ignored",
+    "test_pg_mutation_due_job_accepted_during_probe": "a due job is accepted during read-only probing",
+    "test_pg_mutation_opening_writers_recorded_safe_before_ack": "opening writers is recorded as safe until acknowledged",
+    "test_pg_mutation_reversal_reuses_writer_epoch": "reversal reuses the writer epoch",
+    "test_pg_mutation_reversal_loses_acknowledged_rows": "reversal loses acknowledged rows",
+    "test_pg_mutation_incompatible_reader_reopened": "an incompatible reader is reopened",
+    "test_pg_mutation_reconnect_presents_old_epoch": "a reconnect can present the old epoch",
+}
 
+
+class PlantedBugs(unittest.TestCase):
+    def _assert_pg_mutation(self, description: str) -> None:
+        self.assertEqual(len(_PG_MUTATION_TESTS), len(PG_BUGS))
+        self.assertEqual(set(_PG_MUTATION_TESTS.values()), set(_PG_BUGS_BY_DESC))
+        self.assertEqual(pg_outcome(_PG_BUGS_BY_DESC[description]), "failed", description)
+
+    def test_pg_mutation_production_policy_accepts_cleanup_roots(self) -> None:
+        self._assert_pg_mutation("a production policy accepts cleanup roots")
+
+    def test_pg_mutation_final_admission_check_skipped(self) -> None:
+        self._assert_pg_mutation("the final admission check is skipped")
+
+    def test_pg_mutation_post_base_wal_unchecked(self) -> None:
+        self._assert_pg_mutation("post-base WAL goes unchecked")
+
+    def test_pg_mutation_different_timeline_accepted(self) -> None:
+        self._assert_pg_mutation("a different timeline is accepted")
+
+    def test_pg_mutation_missing_object_version_defaulted(self) -> None:
+        self._assert_pg_mutation("a missing object version is silently defaulted")
+
+    def test_pg_mutation_replayed_payload_ignored(self) -> None:
+        self._assert_pg_mutation("the replayed payload is ignored")
+
+    def test_pg_mutation_sqlite_receiver_takes_cluster(self) -> None:
+        self._assert_pg_mutation("the SQLite receiver takes a cluster")
+
+    def test_pg_mutation_plan_and_artifact_bindings_ignored(self) -> None:
+        self._assert_pg_mutation("plan and artifact bindings are ignored")
+
+    def test_pg_mutation_due_job_accepted_during_probe(self) -> None:
+        self._assert_pg_mutation("a due job is accepted during read-only probing")
+
+    def test_pg_mutation_opening_writers_recorded_safe_before_ack(self) -> None:
+        self._assert_pg_mutation("opening writers is recorded as safe until acknowledged")
+
+    def test_pg_mutation_reversal_reuses_writer_epoch(self) -> None:
+        self._assert_pg_mutation("reversal reuses the writer epoch")
+
+    def test_pg_mutation_reversal_loses_acknowledged_rows(self) -> None:
+        self._assert_pg_mutation("reversal loses acknowledged rows")
+
+    def test_pg_mutation_incompatible_reader_reopened(self) -> None:
+        self._assert_pg_mutation("an incompatible reader is reopened")
+
+    def test_pg_mutation_reconnect_presents_old_epoch(self) -> None:
+        self._assert_pg_mutation("a reconnect can present the old epoch")
 
     def test_every_bug_is_noticed(self) -> None:
         with ThreadPoolExecutor(4) as pool:

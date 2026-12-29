@@ -70,7 +70,6 @@ jobs:
       - name: Check inspection, boot page and timing inputs byte for byte
         run: python3 -B bin/emit-site-facts.py --check
   test:
-    needs: fast-checks
     strategy:
       fail-fast: false
       matrix:
