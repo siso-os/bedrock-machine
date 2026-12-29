@@ -107,21 +107,71 @@ def _setting(value) -> str:
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
 
 
+def _clone_command() -> list[str] | None:
+    """The system cp, by fixed path: a coreutils on PATH may not know the platform's clone flag."""
+    cp = next((path for path in ("/bin/cp", "/usr/bin/cp") if os.access(path, os.X_OK)), None)
+    if cp is None:
+        return None
+    if sys.platform == "linux":
+        return [cp, "-a", "--reflink=auto", "--"]
+    return [cp, "-cRp"] if sys.platform == "darwin" else None
+
+
+def fast_copytree(src: Path, dst: Path) -> Path:
+    """Copy a tree to a new path, sharing blocks where the filesystem can. The bytes are those of shutil.copytree.
+
+    Links are copied as links. Like shutil.copytree this does not fsync. Any cp failure, such as a cp without the
+    clone flag, removes the partial copy and starts again with shutil.copytree.
+    """
+    src, dst = Path(src).absolute(), Path(dst).absolute()  # never read as a cp option
+    if not src.is_dir():
+        raise NotADirectoryError(str(src))
+    if os.path.lexists(dst):
+        raise FileExistsError(str(dst))
+    command = _clone_command()
+    if command is not None:
+        try:
+            done = subprocess.run([*command, str(src), str(dst)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+            if done.returncode == 0:
+                return dst
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if os.path.lexists(dst):
+            shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=True)
+    return dst
+
+
+def init_cluster(data: Path, user: str) -> None:
+    """Create a throwaway cluster. --no-sync skips only the flush of the files initdb wrote: a power cut loses a
+    directory that is deleted anyway. The server started on it still runs with fsync on."""
+    run("initdb", "--no-sync", "-D", data, "--no-locale", "-E", "UTF8", "-A", "trust", "-U", user)
+
+
 @contextmanager
-def disposable(parent: Path, user: str, database="postgres", *, base=None, settings=None):
-    """Only start our own new directory. Never start a backup with its source settings."""
+def disposable(parent: Path, user: str, database="postgres", *, base=None, template=None, settings=None):
+    """Only start our own new directory. Never start a backup with its source settings.
+
+    `template` is a stopped cluster from init_cluster for the same user, cloned instead of running initdb. Its clones
+    share one system identifier, so never use it for clusters that must be told apart.
+    """
+    if base is not None and template is not None:
+        raise ValueError("base and template are exclusive")
     with (tempfile.TemporaryDirectory(dir=parent, prefix=".restore-") as work,
           tempfile.TemporaryDirectory(prefix="pg-") as sock):
         data = Path(work).resolve() / "cluster"
         client = Pg(Path(sock).resolve(), user, database)
-        if base is None:
-            run("initdb", "-D", data, "--no-locale", "-E", "UTF8", "-A", "trust", "-U", user)
+        if template is not None:
+            fast_copytree(template, data)
+        elif base is None:
+            init_cluster(data, user)
         else:
             if base.is_symlink() or any(p.is_symlink() for p in base.rglob("*")) or (base / "tablespace_map").exists():
                 raise Refused("external_storage_refused")
             if any((base / name).exists() for name in ("postmaster.pid", "recovery.signal", "standby.signal")):
                 raise Refused("unsafe_recovery_source")
-            shutil.copytree(base, data)
+            fast_copytree(base, data)
             (data / "recovery.signal").touch()
         # The socket's parent is private (0700). Disable TCP, archiving and all
         # source includes, preload hooks, standby settings and external paths.
