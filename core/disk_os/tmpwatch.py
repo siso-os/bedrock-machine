@@ -568,6 +568,77 @@ def inspect_tmp_entry(
     return {"hold": None, "bytes": total, "newest": newest, "repos": repos, "files": files}
 
 
+def _is_unborn_scratch_git_repo(repo: str) -> bool:
+    """Fail-closed check: True iff `repo/.git` is an unborn or aborted `git init` stub with zero commits, refs, remotes, stashes, packs, or linked worktrees."""
+    dot_git = os.path.join(repo, ".git")
+    try:
+        st = os.lstat(dot_git)
+    except OSError:
+        return False
+    # Never treat a linked worktree `.git` file or symlink as an unborn scratch repo.
+    if not stat_mod.S_ISDIR(st.st_mode):
+        return False
+    wt_dir = os.path.join(dot_git, "worktrees")
+    if os.path.lexists(wt_dir):
+        try:
+            if not os.path.isdir(wt_dir) or os.listdir(wt_dir):
+                return False
+        except OSError:
+            return False
+
+    head_path = os.path.join(dot_git, "HEAD")
+    config_path = os.path.join(dot_git, "config")
+    if not os.path.lexists(head_path) and not os.path.lexists(config_path):
+        # Aborted/partially-cleaned `.git` stub: allow only if zero refs, zero packed-refs, zero packfiles.
+        if os.path.lexists(os.path.join(dot_git, "packed-refs")):
+            return False
+        refs_dir = os.path.join(dot_git, "refs")
+        if os.path.lexists(refs_dir):
+            if os.path.islink(refs_dir) or not os.path.isdir(refs_dir):
+                return False
+            walk_err = False
+
+            def _on_ref_err(_err: OSError) -> None:
+                nonlocal walk_err
+                walk_err = True
+
+            for _r, _ds, fs in os.walk(refs_dir, followlinks=False, onerror=_on_ref_err):
+                if walk_err or fs:
+                    return False
+            if walk_err:
+                return False
+        pack_dir = os.path.join(dot_git, "objects", "pack")
+        if os.path.lexists(pack_dir):
+            try:
+                if os.path.islink(pack_dir) or not os.path.isdir(pack_dir):
+                    return False
+                if any(fn.endswith(".pack") for fn in os.listdir(pack_dir)):
+                    return False
+            except OSError:
+                return False
+        return True
+
+    rc_gd, _out_gd, _ = git_run(repo, ["rev-parse", "--git-dir"], timeout=10.0)
+    if rc_gd != 0:
+        return False
+    rc_sym, out_sym, _ = git_run(repo, ["symbolic-ref", "-q", "HEAD"], timeout=10.0)
+    if rc_sym != 0 or not out_sym.strip():
+        return False
+    rc_head, out_head, _ = git_run(repo, ["rev-parse", "--verify", "-q", "HEAD"], timeout=10.0)
+    if rc_head == 0 or out_head.strip():
+        return False
+    rc_refs, out_refs, _ = git_run(repo, ["for-each-ref", "--count=1"], timeout=10.0)
+    if rc_refs != 0 or out_refs.strip():
+        return False
+    rc_rem, out_rem, _ = git_run(repo, ["remote"], timeout=10.0)
+    if rc_rem != 0 or out_rem.strip():
+        return False
+    rc_st, out_st, _ = git_run(repo, ["stash", "list"], timeout=10.0)
+    if rc_st != 0 or out_st.strip():
+        return False
+    return True
+
+
 def _unknown_blobs_set(files: list[str], stores: tuple[str, ...], *, deadline: float | None = None) -> set[str]:
     """Set of paths in `files` whose blob OID no rescue object store holds (batched across an entire sweep)."""
     if not files:
@@ -981,7 +1052,7 @@ def sweep_tmp(
                 rem_s = deadline - time.monotonic()
                 if rem_s <= 0:
                     break
-                rem_ms = max(100, min(2500, int(rem_s * 1000)))
+                rem_ms = max(100, min(15000, int(rem_s * 1000)))
                 try:
                     scan_res = native_tmp_scan_fn(
                         real_root,
@@ -994,7 +1065,7 @@ def sweep_tmp(
                         budget_ms=rem_ms,
                         max_files_per_entry=50_000,
                         max_loose_files=4000,
-                        timeout_s=max(1.0, min(6.0, rem_s + 1.0)),
+                        timeout_s=max(2.0, min(20.0, rem_s + 1.0)),
                     )
                 except Exception:
                     scan_res = None
@@ -1105,8 +1176,11 @@ def sweep_tmp(
                 pass  # plan: candidates only, the rescue verdict needs `siso-disk tmp`
             elif cls in ("cache", "ephemeral_harness", ORPHAN):
                 if insp["repos"]:
-                    _hold(path, f"{cls}-contains-git-checkout", insp["bytes"])
-                    continue
+                    if cls == "ephemeral_harness" and all(_is_unborn_scratch_git_repo(r) for r in insp["repos"]):
+                        pass
+                    else:
+                        _hold(path, f"{cls}-contains-git-checkout", insp["bytes"])
+                        continue
             else:
                 need_spill = bool(insp.get("force_tmpfs_spill"))
                 proofs: list[dict[str, Any]] = []
