@@ -1,16 +1,16 @@
 {
   "schema": "siso.bedrock-machine-timings/1",
-  "inputsDigest": "2a27eaf9cf84c783214812f2184a0b506ac875936f88f4364fa797218bb55ad7",
-  "measured_at": "2026-12-29T21:31:13Z",
-  "measured_on_commit": "7e72dbec37f0fde00d2f7be587220936d9a2165a",
+  "inputsDigest": "f83ff5b6a5994b305a028746dcadb5231d559d2af6c5678325b74447ea75fa0b",
+  "measured_at": "2026-12-29T22:25:41Z",
+  "measured_on_commit": "3bf476ecac31930d391f5e1818275a2b80981dd8",
   "platform": "linux/aarch64",
   "python": "3.14",
   "sandbox": "disposable tempdir (no host mutation)",
   "measurements_ms": {
-    "quarantine_undo_ms": 22.69,
-    "client_health_collect_ms": 185.4,
-    "release_receive_status_ms": 243.6,
-    "disk_doctor_sandbox_ms": 1678.2
+    "quarantine_undo_ms": 9.63,
+    "client_health_collect_ms": 115.0,
+    "release_receive_status_ms": 78.9,
+    "disk_doctor_sandbox_ms": 1353.2
   },
   "original": {
     "schema": "siso.bedrock-machine-timings/1",

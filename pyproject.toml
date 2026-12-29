@@ -26,6 +26,7 @@ Homepage = "https://disk-os.sisolabs.space"
 Repository = "https://github.com/siso-os/bedrock-machine"
 
 [project.scripts]
+siso-autonomic = "disk_os.autonomic:main"
 siso-disk = "disk_os.cli:main"
 siso-disk-mcp = "disk_os.disk_mcp:main"
 siso-client-health = "ops.client_health:main"
