@@ -1180,6 +1180,9 @@ def default_tmp_classes(uid: int) -> dict[str, list[str]]:
             "os-ci-",
             "agency-os-pg16-",
             "ci-trace-",
+            "ci-run-",
+            "PostgreSQL.",
+            ".pnpm-store",
         ],
         "fixture": [
             "tmp.",
@@ -1187,7 +1190,6 @@ def default_tmp_classes(uid: int) -> dict[str, list[str]]:
             "vitest-",
             "playwright-",
             "bwrap-",
-            "ci-run-",
             "box-run.",
             "kit-prove-",
             "ae-draft-",
