@@ -268,11 +268,25 @@ class Policy:
                 skip_open = entry.get("skip_open", True)
                 if not isinstance(root, str) or not root.strip():
                     raise ValueError("cache_keep_latest entry requires a non-empty string 'root'")
-                if type(keep) is not int or keep < 1:
-                    raise ValueError("cache_keep_latest entry 'keep' must be an integer >= 1")
+                has_max_mib = "max_mib" in entry and entry.get("max_mib") is not None
+                if has_max_mib:
+                    max_mib = entry.get("max_mib")
+                    if (
+                        isinstance(max_mib, bool)
+                        or not isinstance(max_mib, (int, float))
+                        or not math.isfinite(float(max_mib))
+                        or float(max_mib) <= 0
+                    ):
+                        raise ValueError("cache_keep_latest entry 'max_mib' must be a number > 0")
+                if type(keep) is not int or (keep < 0 if has_max_mib else keep < 1):
+                    raise ValueError(
+                        "cache_keep_latest entry 'keep' must be an integer >= 1 (or >= 0 when 'max_mib' is set)"
+                    )
                 if not isinstance(skip_open, bool):
                     raise ValueError("cache_keep_latest entry 'skip_open' must be a boolean")
                 parsed_entry: dict[str, Any] = {"root": _expand(root.strip()), "keep": keep, "skip_open": skip_open}
+                if has_max_mib:
+                    parsed_entry["max_mib"] = float(entry["max_mib"])
                 if "allow_git_cache" in entry:
                     allow_git_cache = entry.get("allow_git_cache")
                     if not isinstance(allow_git_cache, bool):
