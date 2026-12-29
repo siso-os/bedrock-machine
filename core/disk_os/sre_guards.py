@@ -1836,12 +1836,16 @@ def run_all_guards(
     *,
     selected_guards: Optional[Sequence[str]] = None,
     now: Optional[float] = None,
+    guard_overrides: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run all (or selected) SRE guards from a structured config snapshot."""
     names = list(selected_guards) if selected_guards else list(ALL_GUARD_NAMES)
     results: Dict[str, Dict[str, Any]] = {}
 
     for gname in names:
+        if guard_overrides and gname in guard_overrides:
+            results[gname] = dict(guard_overrides[gname])
+            continue
         section = config.get(gname)
         if not isinstance(section, Mapping):
             results[gname] = _guard_result(
@@ -1904,17 +1908,29 @@ def run_all_guards(
                 f"{gname} OK",
             )
 
-    passed = sum(1 for r in results.values() if r["ok"])
-    failed = len(results) - passed
-    overall_ok = failed == 0 and len(results) > 0
+    passed = sum(1 for r in results.values() if r.get("status") == "ok")
+    not_applicable = sum(1 for r in results.values() if r.get("status") == "not_applicable")
+    unknown = sum(1 for r in results.values() if r.get("status") == "unknown")
+    failed = sum(1 for r in results.values() if r.get("status") not in ("ok", "not_applicable", "unknown"))
+    overall_ok = len(results) > 0 and passed > 0 and failed == 0 and unknown == 0
+    if overall_ok:
+        overall_status = "ok"
+    elif len(results) > 0 and not_applicable == len(results):
+        overall_status = "not_applicable"
+    elif passed == 0 and unknown > 0 and failed == 0:
+        overall_status = "unknown"
+    else:
+        overall_status = "fail"
     return {
         "schema": SCHEMA,
         "ok": overall_ok,
-        "status": "ok" if overall_ok else "fail",
+        "status": overall_status,
         "counts": {
             "total": len(results),
             "passed": passed,
             "failed": failed,
+            "unknown": unknown,
+            "not_applicable": not_applicable,
             "findings": sum(len(r["findings"]) for r in results.values()),
         },
         "guards": results,
@@ -1927,7 +1943,15 @@ def _format_human_report(report: Mapping[str, Any]) -> str:
         f"({report['counts']['passed']}/{report['counts']['total']} guards passed)",
     ]
     for name, res in report["guards"].items():
-        tag = "OK  " if res["ok"] else "FAIL"
+        status = res.get("status", "fail")
+        if status == "ok":
+            tag = "OK  "
+        elif status == "not_applicable":
+            tag = "N/A "
+        elif status == "unknown":
+            tag = "UNKN"
+        else:
+            tag = "FAIL"
         lines.append(f"  [{tag}] {name}: {res['summary']}")
         for finding in res["findings"]:
             sev = finding["severity"].upper()
@@ -1938,32 +1962,34 @@ def _format_human_report(report: Mapping[str, Any]) -> str:
 
 
 def _build_live_config(args: argparse.Namespace) -> Dict[str, Any]:
-    unit_dirs = args.unit_dir or ["/etc/systemd/system", "/usr/lib/systemd/system"]
-    units, mounts = collect_staging_tmpfs_facts(unit_dirs=unit_dirs)
-    cfg: Dict[str, Any] = {
-        "staging_tmpfs": {
-            "units": units,
-            "mounts": mounts,
-            "max_artifact_bytes": parse_byte_size(args.max_artifact_bytes) or (4 * GIB),
-        },
-        "oomd_slice_isolation": {
-            "units": units,
-            "protected_services": args.protected_service or None,
-            "batch_services": args.batch_service or None,
-        },
-    }
-    if args.alerts_json:
-        cfg["alert_channels"] = json.loads(Path(args.alerts_json).read_text(encoding="utf-8"))
-    rel_cfg: Dict[str, Any] = {}
-    if args.release_dir:
-        rel_cfg["release_dirs"] = list(args.release_dir)
-    if args.http_log:
-        rel_cfg["http_events"] = Path(args.http_log).read_text(encoding="utf-8", errors="replace")
-    if rel_cfg:
-        rel_cfg["max_releases"] = args.max_releases
-        rel_cfg["max_bytes"] = parse_byte_size(args.max_release_bytes) or DEFAULT_MAX_RELEASE_BYTES
-        cfg["release_bloat_and_silent_failures"] = rel_cfg
-    return cfg
+    from .sre_live_collect import collect_live_config, load_host_profile
+
+    profile = load_host_profile(args.profile) if getattr(args, "profile", None) else None
+    config, _overrides, _meta = collect_live_config(
+        profile=profile,
+        unit_dirs=args.unit_dir,
+        proc_mounts_path=getattr(args, "proc_mounts", None),
+        staging_paths=getattr(args, "staging_path", None),
+        protected_services=args.protected_service,
+        batch_services=args.batch_service,
+        max_artifact_bytes=args.max_artifact_bytes,
+        use_systemctl=False if getattr(args, "no_systemctl", False) else None,
+        alerts_json=args.alerts_json,
+        channel_health=getattr(args, "channel_health", None),
+        deadman_file=getattr(args, "deadman_file", None),
+        active_subscribers=getattr(args, "active_subscribers", None),
+        max_degraded_seconds=getattr(args, "max_degraded_seconds", None),
+        max_heartbeat_age_seconds=getattr(args, "max_heartbeat_age_seconds", None),
+        release_dirs=args.release_dir,
+        http_logs=[args.http_log] if args.http_log else None,
+        http_log_tail_lines=getattr(args, "http_log_tail_lines", None),
+        http_log_tail_bytes=getattr(args, "http_log_tail_bytes", None),
+        retry_queue_files=getattr(args, "retry_queue_file", None),
+        max_releases=args.max_releases,
+        max_release_bytes=args.max_release_bytes,
+        probe_timeout_seconds=getattr(args, "probe_timeout", None),
+    )
+    return config
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1981,7 +2007,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Collect live host systemd units and mount facts instead of reading a snapshot file.",
+        help="Collect live host systemd units, mount facts, probes, and bounded log tails.",
+    )
+    parser.add_argument(
+        "--profile",
+        help="Path to siso.sre-host-profile/1 JSON inventory for --live mode.",
     )
     parser.add_argument(
         "--guard",
@@ -1995,6 +2025,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Systemd unit directory to scan in --live mode (repeatable).",
     )
     parser.add_argument(
+        "--proc-mounts",
+        help="Path to /proc/mounts (or fixture file) in --live mode.",
+    )
+    parser.add_argument(
+        "--staging-path",
+        action="append",
+        help="Staging directory path to inspect via statvfs in --live mode (repeatable).",
+    )
+    parser.add_argument(
+        "--no-systemctl",
+        action="store_true",
+        help="Skip live systemctl show queries in --live mode.",
+    )
+    parser.add_argument(
         "--protected-service",
         action="append",
         help="Protected always-on service name in --live mode (repeatable).",
@@ -2006,12 +2050,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--max-artifact-bytes",
-        default="4G",
+        default=None,
         help="Max backup/recording artifact size for staging_tmpfs in --live mode (default: 4G).",
     )
     parser.add_argument(
         "--alerts-json",
         help="Path to alert_channels JSON file in --live mode.",
+    )
+    parser.add_argument(
+        "--channel-health",
+        action="append",
+        help="Alert channel health probe (<url|file> or <name>=<url|file>, repeatable).",
+    )
+    parser.add_argument(
+        "--deadman-file",
+        help="Path to deadman heartbeat JSON or timestamp file in --live mode.",
+    )
+    parser.add_argument(
+        "--active-subscribers",
+        type=int,
+        default=None,
+        help="Override active subscriber count in --live mode.",
+    )
+    parser.add_argument(
+        "--max-degraded-seconds",
+        type=float,
+        default=None,
+        help="Max grace seconds for a degraded alert channel in --live mode (default: 900).",
+    )
+    parser.add_argument(
+        "--max-heartbeat-age-seconds",
+        type=float,
+        default=None,
+        help="Max deadman heartbeat age seconds in --live mode (default: 600).",
+    )
+    parser.add_argument(
+        "--probe-timeout",
+        type=float,
+        default=None,
+        help="Bounded timeout seconds per HTTP/systemctl probe in --live mode (clamped <= 2.0).",
     )
     parser.add_argument(
         "--release-dir",
@@ -2020,17 +2097,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--http-log",
-        help="Path to HTTP status log file to audit in --live mode.",
+        action="append",
+        help="Path to HTTP status log file to tail in --live mode (repeatable).",
+    )
+    parser.add_argument(
+        "--http-log-tail-lines",
+        type=int,
+        default=None,
+        help="Max trailing lines to read per HTTP log file (default: 500).",
+    )
+    parser.add_argument(
+        "--http-log-tail-bytes",
+        type=int,
+        default=None,
+        help="Max trailing bytes to read per HTTP log file (default: 262144).",
+    )
+    parser.add_argument(
+        "--retry-queue-file",
+        action="append",
+        help="Path to JSON retry queue telemetry file in --live mode (repeatable).",
     )
     parser.add_argument(
         "--max-releases",
         type=int,
-        default=DEFAULT_MAX_RELEASES,
+        default=None,
         help=f"Maximum releases per directory in --live mode (default: {DEFAULT_MAX_RELEASES}).",
     )
     parser.add_argument(
         "--max-release-bytes",
-        default="5G",
+        default=None,
         help="Maximum bytes per release directory in --live mode (default: 5G).",
     )
     parser.add_argument(
@@ -2049,8 +2144,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config = json.loads(raw)
             if not isinstance(config, Mapping):
                 raise ValueError("Top-level JSON config must be an object.")
+            selected = args.guard if args.guard else list(ALL_GUARD_NAMES)
+            report = run_all_guards(config, selected_guards=selected)
         else:
-            config = _build_live_config(args)
+            from .sre_live_collect import load_host_profile, run_live_guards
+
+            profile = load_host_profile(args.profile) if args.profile else None
+            report = run_live_guards(
+                selected_guards=args.guard,
+                profile=profile,
+                unit_dirs=args.unit_dir,
+                proc_mounts_path=args.proc_mounts,
+                staging_paths=args.staging_path,
+                protected_services=args.protected_service,
+                batch_services=args.batch_service,
+                max_artifact_bytes=args.max_artifact_bytes,
+                use_systemctl=False if args.no_systemctl else None,
+                alerts_json=args.alerts_json,
+                channel_health=args.channel_health,
+                deadman_file=args.deadman_file,
+                active_subscribers=args.active_subscribers,
+                max_degraded_seconds=args.max_degraded_seconds,
+                max_heartbeat_age_seconds=args.max_heartbeat_age_seconds,
+                release_dirs=args.release_dir,
+                http_logs=args.http_log,
+                http_log_tail_lines=args.http_log_tail_lines,
+                http_log_tail_bytes=args.http_log_tail_bytes,
+                retry_queue_files=args.retry_queue_file,
+                max_releases=args.max_releases,
+                max_release_bytes=args.max_release_bytes,
+                probe_timeout_seconds=args.probe_timeout,
+            )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         err_payload = {
             "schema": SCHEMA,
@@ -2063,9 +2187,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"siso-alert-doctor: error loading inputs: {exc}", file=sys.stderr)
         return 2
-
-    selected = args.guard if args.guard else list(ALL_GUARD_NAMES)
-    report = run_all_guards(config, selected_guards=selected)
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
