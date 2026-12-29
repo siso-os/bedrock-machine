@@ -149,7 +149,7 @@ some-service 2>&1 | core/native/log-scrub/target/release/siso-log-scrub
 
 ## Run the Tests
 
-For the [Bedrock CI contract](bedrock-ci.json), check out [Bedrock v3.42.0](https://github.com/siso-os/siso-ecosystem/tree/v3.42.0) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the six repository folders.
+For the [Bedrock CI contract](bedrock-ci.json), check out [Bedrock v3.42.1](https://github.com/siso-os/siso-ecosystem/tree/v3.42.1) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the six repository folders.
 
 ```bash
 NODE_COMPILE_CACHE="$HOME/.cache/bedrock-node" node ../bedrock/bin/siso-ci.ts run --clock pr
