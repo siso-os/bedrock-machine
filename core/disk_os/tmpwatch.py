@@ -770,7 +770,7 @@ def _tmpfs_spill_root(house: str | None, date: str) -> str:
 
 
 def _spill_tmpfs_dir_to_disk(
-    src: str, dest_parent: str, slug: str, entry_bytes: int, min_disk_free: int = TMPFS_SPILL_MIN_DISK_FREE
+    src: str, dest_parent: str, slug: str, entry_bytes: int, min_disk_free: int | None = None
 ) -> dict[str, Any]:
     """Losslessly copy an unheld RAM-backed tmpfs directory to disk before removing it from tmpfs."""
     try:
@@ -784,7 +784,8 @@ def _spill_tmpfs_dir_to_disk(
         avail = stv.f_bavail * stv.f_frsize
     except OSError as exc:
         return {"ok": False, "reason": f"tmpfs-spill-statvfs:{exc}"}
-    need = max(min_disk_free, entry_bytes * 3)
+    floor = TMPFS_SPILL_MIN_DISK_FREE if min_disk_free is None else min_disk_free
+    need = max(floor, entry_bytes * 3)
     if avail < need:
         return {"ok": False, "reason": f"tmpfs-spill-low-disk:{avail // (1024**3)}GiB"}
     staging = unique_dir(dest_parent, f".spill-{slug}")
