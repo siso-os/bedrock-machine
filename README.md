@@ -73,7 +73,7 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **1151** tests across **89** files (**1103** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated Python test suite (Linux + macOS CI parity) | **1155** tests across **89** files (**1107** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Native helpers & Rust workspace crates | **1** Rust crate ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), **51** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![deny(unsafe_code)]` | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Shipped surface & kernel boundary fence | **16** `bin/` commands + **4** core module CLIs (**20** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
@@ -108,7 +108,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | [`core/`](core/disk_os) | **107** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **1** Rust crate (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | **8** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **16** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **1151** Python tests across **89** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`tests/`](tests) | **1155** Python tests across **89** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 <!-- frontdoor-counts:end:architecture -->

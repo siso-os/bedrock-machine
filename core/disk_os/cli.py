@@ -1782,6 +1782,9 @@ def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db:
             did.update({part: data[part] for part in ("first_aid", "finished", "saves", "autopilot", "cleared_tmp") if data.get(part)})
             if args.apply and data.get("below_floor") and found.get("stopped") and now:
                 continue
+            if args.apply and data.get("cooldown_skipped"):
+                snapshot = {"taken": False, "skipped": "no-progress-cooldown"}
+                break
             # Below the alarm's line cleaning comes first, and a survey of some hours ago says enough.
             rare = {"every_s": _lazy("URGENT_SURVEY_S")} if urgent else {"every_s": _lazy("ROOMY_S")} if _lazy("is_roomy")(policy, left, lines[0]) else {}
             if args.apply and SURVEY_APART:
