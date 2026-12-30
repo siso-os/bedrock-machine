@@ -604,6 +604,24 @@ class Sensor2OomKillTests(unittest.TestCase):
             self.assertEqual(res["findings"][0]["detail"]["service"], "scratch-worker")
 
 
+    def test_dmesg_fallback_keeps_the_lookback_window(self) -> None:
+        calls = []
+
+        def slow_journal(cmd, **_kwargs):
+            calls.append(cmd)
+            if cmd[0] == "journalctl":
+                raise subprocess.TimeoutExpired(cmd, 3.0)
+            return subprocess.CompletedProcess(cmd, 0, "[Mon Jan  1 00:00:01 2026] oom-kill:task=node\n", "")
+
+        with mock.patch.object(autonomic.platform, "system", return_value="Linux"), \
+                mock.patch.object(autonomic.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+                mock.patch.object(autonomic.subprocess, "run", side_effect=slow_journal):
+            lines, source, error = autonomic.collect_oom_log_lines(lookback_seconds=900)
+        self.assertEqual((len(lines), source, error), (1, "dmesg", None))
+        self.assertEqual([cmd[0] for cmd in calls], ["journalctl", "dmesg"])
+        self.assertEqual(calls[1][calls[1].index("--since") + 1], "-900s")
+
+
 class Sensor3HostHygieneTests(unittest.TestCase):
     def test_missing_move_pins_expected_file_low_disk_and_zombie_ci(self) -> None:
         with tempfile.TemporaryDirectory() as td:

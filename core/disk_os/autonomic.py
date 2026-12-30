@@ -1234,10 +1234,12 @@ def collect_oom_log_lines(
         except (OSError, subprocess.SubprocessError):
             pass
 
+    # A busy machine can make journalctl time out. The kernel ring buffer goes
+    # back to boot, so it needs the same window or an old kill counts as new.
     if shutil.which("dmesg"):
         try:
             proc = subprocess.run(
-                ["dmesg", "-T"],
+                ["dmesg", "-T", "--since", f"-{max(60, int(lookback_seconds))}s"],
                 capture_output=True,
                 text=True,
                 timeout=_SUBPROCESS_TIMEOUT_SEC,
