@@ -2564,6 +2564,10 @@ def run_autopilot(
 
 FIRST_AID_STAMP = "guard-last-first-aid"
 GUARD_STAMP = "guard-last-escalation"
+NO_PROGRESS_STAMP = "guard-no-progress.json"
+NO_PROGRESS_COOLDOWN_S = 3600.0  # 60 min backoff after a guard run that reclaimed < 16 MiB
+NO_PROGRESS_RECLAIMED_BYTES = 16 * 1024 * 1024  # 16 MiB
+NO_PROGRESS_FREE_DROP_BYTES = 2 * 1024**3  # re-run early if free space drops by >= 2 GiB
 TMP_GUARD_STAMP = "guard-last-tmp-sweep"
 TMP_SHORT_STAMP = "guard-last-tmp-clearing"
 FINISHED_STAMP = "guard-last-finished-copies"
@@ -2890,6 +2894,56 @@ def send_digest(policy: Policy, store: LeaseStore, issues_path: str | None = Non
     return "sent"
 
 
+def _read_no_progress(state_dir: str) -> dict[str, Any] | None:
+    path = os.path.join(state_dir, NO_PROGRESS_STAMP)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return None
+        ts = data.get("ts")
+        free_b = data.get("free_bytes")
+        reclaimed_b = data.get("reclaimed_bytes")
+        if (
+            isinstance(ts, bool) or not isinstance(ts, (int, float))
+            or isinstance(free_b, bool) or not isinstance(free_b, int)
+            or isinstance(reclaimed_b, bool) or not isinstance(reclaimed_b, int)
+        ):
+            return None
+        return {"ts": float(ts), "free_bytes": free_b, "reclaimed_bytes": reclaimed_b}
+    except (OSError, ValueError):
+        return None
+
+
+def _write_no_progress(state_dir: str, ts: float, free_bytes: int, reclaimed_bytes: int) -> None:
+    path = os.path.join(state_dir, NO_PROGRESS_STAMP)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"ts": float(ts), "free_bytes": int(free_bytes), "reclaimed_bytes": int(reclaimed_bytes)}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def _clear_no_progress(state_dir: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(state_dir, NO_PROGRESS_STAMP))
+
+
+def _reclaimed_from_summary(summary: dict[str, Any]) -> int | None:
+    """Best measured bytes reclaimed from an autopilot summary, or None if unavailable/deferred."""
+    if summary.get("dedupe_deferred_for"):
+        return None
+    vals = [
+        int(v)
+        for v in (summary.get("net_free_bytes"), summary.get("total_reclaimed_bytes"))
+        if not isinstance(v, bool) and isinstance(v, (int, float))
+    ]
+    return max(vals) if vals else None
+
+
 def run_guard(
     policy: Policy,
     store: LeaseStore,
@@ -2926,6 +2980,29 @@ def run_guard(
     run_lock_path = os.path.join(state_dir, "run.lock")
     heavy_lock_path = os.path.join(state_dir, "heavy.lock")
     out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
+    now = time.time()
+    no_progress_override = False
+    if apply and free < floor_b:
+        prev_np = _read_no_progress(state_dir)
+        if prev_np is not None and prev_np["reclaimed_bytes"] < NO_PROGRESS_RECLAIMED_BYTES:
+            age_s = now - prev_np["ts"]
+            dropped = prev_np["free_bytes"] - free
+            if dropped >= NO_PROGRESS_FREE_DROP_BYTES:
+                no_progress_override = True
+                _clear_no_progress(state_dir)
+            elif 0 <= age_s < NO_PROGRESS_COOLDOWN_S:
+                tmp_out = _guard_tmpfs(policy, store, apply, tmp_cooldown_min)
+                if tmp_out is not None:
+                    out["tmp"] = tmp_out
+                out.update(
+                    action="cooldown",
+                    cooldown_skipped=True,
+                    cooldown_reason="no-progress",
+                    cooldown_left_s=int(NO_PROGRESS_COOLDOWN_S - age_s),
+                    last_reclaimed_bytes=prev_np["reclaimed_bytes"],
+                    last_free_bytes=prev_np["free_bytes"],
+                )
+                return out
     try:
         out["usage"] = usage.watch(policy, state_dir, apply, issues_path)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:  # a reading is no reason to leave a disk full
@@ -2994,6 +3071,7 @@ def run_guard(
     if free >= floor_b:
         out["action"] = "none"
         if apply:
+            _clear_no_progress(state_dir)
             out["resolved"] = auto_resolve_cleared_fingerprints(set(), ("guard:below-floor",), issues_path)
         return out
     stamp = os.path.join(state_dir, GUARD_STAMP)
@@ -3006,7 +3084,7 @@ def run_guard(
     tmp_every = URGENT_TMP_S if urgent else 3600.0
     if urgent:
         pause = min(pause, URGENT_COOLDOWN_S)
-    if apply and time.time() - last < pause:
+    if apply and not no_progress_override and time.time() - last < pause:
         out["action"] = "cooldown"
         out["cooldown_left_s"] = int(pause - (time.time() - last))
         if "sweep" not in (tmp_out or {}):
@@ -3050,8 +3128,17 @@ def run_guard(
         free_bytes=free_bytes,
     )
     if apply:  # cooldown starts only once a cycle has really run
+        finished_at = time.time()
         with open(stamp, "w", encoding="utf-8") as fh:
-            fh.write(str(int(time.time())))
+            fh.write(str(int(finished_at)))
+        summary = res.get("summary") or {}
+        reclaimed = _reclaimed_from_summary(summary)
+        after_b = summary.get("df_free_after_bytes")
+        recorded_free = int(after_b) if not isinstance(after_b, bool) and isinstance(after_b, (int, float)) else int(free)
+        if reclaimed is not None and reclaimed < NO_PROGRESS_RECLAIMED_BYTES:
+            _write_no_progress(state_dir, finished_at, recorded_free, reclaimed)
+        else:
+            _clear_no_progress(state_dir)
     out["action"] = "escalated-autopilot"
     out["autopilot"] = res["summary"]
     after = res["summary"]["df_free_after_bytes"]

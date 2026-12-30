@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import json
 import os
 import platform
 import shutil
@@ -465,7 +466,76 @@ class GuardTests(unittest.TestCase):
             r2 = run_guard(self.policy, self.store, floor_gib=10, apply=True, free_bytes=1024**3,
                            issues_path=self.issues, runs_path=self.runs)
             self.assertEqual(r2["action"], "cooldown")
+            self.assertTrue(r2["cooldown_skipped"])
             self.assertEqual(ap.call_count, 1)
+
+    def test_no_progress_cooldown_skips_heavy_work_keeps_tmpfs_and_breaks_on_drop_or_expiry(self) -> None:
+        gib = 1024**3
+        mib = 1024**2
+        low_free = 31 * gib
+        no_prog = {"summary": {"df_free_after_bytes": low_free, "net_free_bytes": 4 * mib, "total_reclaimed_bytes": 4 * mib}}
+        with mock.patch("disk_os.autopilot.run_autopilot", return_value=no_prog) as ap, \
+             mock.patch("disk_os.autopilot._guard_tmpfs", return_value={"action": "none"}) as tmpfs_chk, \
+             mock.patch("disk_os.autopilot.usage.watch", return_value={}) as watch:
+            r1 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=low_free,
+                           issues_path=self.issues, runs_path=self.runs)
+            self.assertEqual(r1["action"], "escalated-autopilot")
+            self.assertEqual(ap.call_count, 1)
+            self.assertEqual(watch.call_count, 1)
+            self.assertEqual(tmpfs_chk.call_count, 1)
+
+            # Still below floor, only 1 GiB further drop (< 2 GiB): skips heavy work, keeps fast tmpfs check.
+            r2 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=30 * gib,
+                           issues_path=self.issues, runs_path=self.runs)
+            self.assertEqual(r2["action"], "cooldown")
+            self.assertTrue(r2["cooldown_skipped"])
+            self.assertEqual(r2["cooldown_reason"], "no-progress")
+            self.assertEqual(r2["tmp"], {"action": "none"})
+            self.assertEqual(ap.call_count, 1)
+            self.assertEqual(watch.call_count, 1)
+            self.assertEqual(tmpfs_chk.call_count, 2)
+
+            # Free disk drops by >= 2 GiB from 31 GiB -> 29 GiB: overrides cooldown and runs again.
+            r3 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=29 * gib,
+                           issues_path=self.issues, runs_path=self.runs)
+            self.assertEqual(r3["action"], "escalated-autopilot")
+            self.assertEqual(ap.call_count, 2)
+
+            # Age both stamps past 60 min: cooldown expires and runs again even without a further drop.
+            state_dir = os.path.dirname(self.store.db_path)
+            np_path = os.path.join(state_dir, "guard-no-progress.json")
+            with open(np_path, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            rec["ts"] -= 3601
+            with open(np_path, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+            esc_path = os.path.join(state_dir, "guard-last-escalation")
+            old = os.stat(esc_path).st_mtime - 3601
+            os.utime(esc_path, (old, old))
+            r4 = run_guard(self.policy, self.store, floor_gib=40, apply=True, cooldown_hours=1.0,
+                           free_bytes=29 * gib, issues_path=self.issues, runs_path=self.runs)
+            self.assertEqual(r4["action"], "escalated-autopilot")
+            self.assertEqual(ap.call_count, 3)
+
+    def test_deferred_guard_run_does_not_arm_no_progress_cooldown(self) -> None:
+        gib = 1024**3
+        deferred = {"summary": {"df_free_after_bytes": 31 * gib, "net_free_bytes": 0,
+                                "total_reclaimed_bytes": 0, "dedupe_deferred_for": ["memory-low"]}}
+        with mock.patch("disk_os.autopilot.run_autopilot", return_value=deferred):
+            run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=31 * gib,
+                      issues_path=self.issues, runs_path=self.runs)
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.store.db_path), "guard-no-progress.json")))
+
+    def test_guard_service_hardening_and_calm_timers(self) -> None:
+        from disk_os.fleet import _render_systemd_units
+
+        units = _render_systemd_units("/bin/siso-disk", "linux-workstation")
+        svc = units["siso-disk-guard.service"]
+        self.assertIn("TimeoutStartSec=180", svc)
+        self.assertIn("MemoryHigh=256M", svc)
+        self.assertIn("MemoryMax=512M", svc)
+        self.assertIn("OnCalendar=*:0/30", units["siso-disk-guard.timer"])
+        self.assertIn("OnUnitActiveSec=30min", units["siso-disk-fingerprint.timer"])
 
 
 class WorkspaceLayoutTests(unittest.TestCase):

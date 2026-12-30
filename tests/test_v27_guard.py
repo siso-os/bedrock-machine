@@ -83,6 +83,17 @@ class GuardTelemetryTests(unittest.TestCase):
         self.assertEqual(data["heartbeat_error"], "unavailable")
         guard.assert_called_once()
 
+    def test_no_progress_cooldown_skips_refresh_snapshot_in_cli(self):
+        with patch("disk_os.cli.external_scan", return_value=False), patch(
+            "disk_os.cli.run_guard",
+            return_value={"free_bytes": 1, "floor_bytes": 10, "below_floor": True,
+                          "action": "cooldown", "cooldown_skipped": True, "cooldown_reason": "no-progress"},
+        ), patch("disk_os.cli.refresh_snapshot", side_effect=AssertionError("should skip snapshot")) as snap:
+            data = self.cli("guard", "--apply")
+        self.assertTrue(data["cooldown_skipped"])
+        self.assertEqual(data["snapshot"], {"taken": False, "skipped": "no-progress-cooldown"})
+        snap.assert_not_called()
+
     def test_cross_platform_staging_preserves_active_settings_and_observe_only(self):
         state = self.home / ".local/state/siso-disk/machine.json"
         policy = self.home / ".config/siso-disk/policy.json"
