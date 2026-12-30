@@ -527,12 +527,12 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.store.db_path), "guard-no-progress.json")))
 
     def test_guard_service_hardening_and_calm_timers(self) -> None:
-        from disk_os.fleet import _render_systemd_units
+        from disk_os.fleet import GUARD_LIMIT_S, _render_systemd_units
 
         units = _render_systemd_units("/bin/siso-disk", "linux-workstation")
         svc = units["siso-disk-guard.service"]
-        self.assertIn("TimeoutStartSec=180", svc)
-        self.assertIn("MemoryHigh=256M", svc)
+        self.assertIn(f"TimeoutStartSec={GUARD_LIMIT_S}", svc)
+        self.assertNotIn("MemoryHigh", svc)
         self.assertIn("MemoryMax=512M", svc)
         self.assertIn("OnCalendar=*:0/30", units["siso-disk-guard.timer"])
         self.assertIn("OnUnitActiveSec=30min", units["siso-disk-fingerprint.timer"])

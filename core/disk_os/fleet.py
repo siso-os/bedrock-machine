@@ -244,6 +244,9 @@ def _darwin_chrome_code_sign_clone_dir() -> list[str]:
 MANAGED_WORKSPACES = frozenset({"SISO_Workspace", *house.HOUSE.get("workspaces", ())})
 # Lane names that are a repo's primary checkout (L0, read-only dedupe source).
 PRIMARY_LANE_NAMES = ("main", "live", "master", "trunk", "prod", "production", "release", "lander", "read-trunk")
+# Longer than all the guard's own budgets together, and than the 37 minutes its longest good run took. At 180 s, with a MemoryHigh of 256M, not one run
+# finished and a disk filled up. MemoryHigh only slows a program that needs more, so the limit here is MemoryMax, which ends it.
+GUARD_LIMIT_S = 45 * 60
 GUARD_FLOOR_GIB = {production_box.PROFILE: production_box.FLOOR_GIB,
                    LOCAL_ONLY: 20.0, "mac-server": 30.0, "mac-client": 20.0, "linux-workstation": 40.0, "linux-vps": 23.0}
 
@@ -754,8 +757,7 @@ Description=30-minute SISO Disk OS guard (escalated autopilot below the disk flo
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-TimeoutStartSec=180
-MemoryHigh=256M
+TimeoutStartSec={GUARD_LIMIT_S}
 MemoryMax=512M
 CPUQuota=40%
 ExecStart=-{bin_path} fleet --notify-below 15

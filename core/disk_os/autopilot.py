@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from disk_os.native_fast import resolve_native_fn
@@ -2082,6 +2082,8 @@ def _phase_free() -> int | None:
 
 
 COMPRESS_BUDGET_S = 120.0
+FIRST_AID_BUDGET_S = 300.0
+GUARD_DEDUPE_BUDGET_S = 180.0
 
 
 def run_autopilot(
@@ -2564,6 +2566,7 @@ def run_autopilot(
 
 FIRST_AID_STAMP = "guard-last-first-aid"
 GUARD_STAMP = "guard-last-escalation"
+GUARD_RUNNING = "guard-running"  # there while a guard is at work, with how many before it were ended
 NO_PROGRESS_STAMP = "guard-no-progress.json"
 NO_PROGRESS_COOLDOWN_S = 3600.0  # 60 min backoff after a guard run that reclaimed < 16 MiB
 NO_PROGRESS_RECLAIMED_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -2932,6 +2935,29 @@ def _clear_no_progress(state_dir: str) -> None:
         os.unlink(os.path.join(state_dir, NO_PROGRESS_STAMP))
 
 
+@contextlib.contextmanager
+def told_when_ended(store: LeaseStore, issues_path: str | None = None) -> Iterator[None]:
+    """An issue when two guards in a row were ended before they had finished: from 00:30 to 06:00 on 30 Dec 2026 twelve were, each looked like a run,
+    and the disk filled up. Use it under guard.lock, where a mark left behind has no live owner. A guard that raises leaves its mark too."""
+    mark = os.path.join(os.path.dirname(store.db_path), GUARD_RUNNING)
+    ended = 0
+    with contextlib.suppress(OSError, ValueError), open(mark, encoding="utf-8") as fh:
+        ended = int(fh.read()) + 1
+    if ended >= 2:
+        open_or_bump_issue(
+            title="The disk guard is ended before it finishes", severity="HIGH", category="capacity",
+            detail=f"{ended} runs in a row were ended by a limit or an error, so little or nothing is being cleaned.",
+            fingerprint="guard:ended", opened_by="autopilot", local_path=issues_path,
+            recommended_fix="Read `journalctl --user -u siso-disk-guard` and compare its limits with GUARD_LIMIT_S.",
+        )
+    with contextlib.suppress(OSError), open(mark, "w", encoding="utf-8") as fh:  # a full disk is no reason not to clean it
+        fh.write(str(ended))
+    yield
+    with contextlib.suppress(OSError):
+        os.unlink(mark)
+    auto_resolve_cleared_fingerprints(set(), ("guard:ended",), issues_path)
+
+
 def _reclaimed_from_summary(summary: dict[str, Any]) -> int | None:
     """Best measured bytes reclaimed from an autopilot summary, or None if unavailable/deferred."""
     if summary.get("dedupe_deferred_for"):
@@ -3013,7 +3039,7 @@ def run_guard(
     if apply and policy.compress_folders and is_urgent(policy, free, floor_b) and _due(store, FIRST_AID_STAMP, FIRST_AID_S):
         try:
             with run_lock(heavy_lock_path), _skip_already_compressed_files():
-                packed = compress_folders(policy, store, dry_run=False, budget_s=300.0, low=True)
+                packed = compress_folders(policy, store, dry_run=False, budget_s=FIRST_AID_BUDGET_S, low=True)
                 out["first_aid"] = {"freed_bytes": packed["freed_bytes"]}
                 compression_complete = packed.get("complete") is True
         except (OSError, subprocess.SubprocessError) as exc:
@@ -3115,7 +3141,7 @@ def run_guard(
         cache_age_hours=ESCALATED_CACHE_H,
         max_lanes_per_run=50,
         git_garbage_age_hours=6.0,
-        dedupe_budget_s=180.0,
+        dedupe_budget_s=GUARD_DEDUPE_BUDGET_S,
         escalated=True,
         trigger="guard-below-floor",
         # Only skip a complete first pass. A timed-out scan still needs the remaining budget.

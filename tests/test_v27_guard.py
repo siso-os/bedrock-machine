@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -10,9 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from disk_os import autopilot, finished, saves, share
 from disk_os.autopilot import run_autopilot, run_guard
 from disk_os.cli import main
-from disk_os.fleet import _render_launchagents, external_scan, install_agent, installed_profile
+from disk_os.fleet import GUARD_LIMIT_S, _render_launchagents, external_scan, install_agent, installed_profile
 from disk_os.fs_ops import run_lock
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
@@ -82,6 +84,29 @@ class GuardTelemetryTests(unittest.TestCase):
         self.assertEqual(data["autopilot"]["net_free_bytes"], 136)
         self.assertEqual(data["heartbeat_error"], "unavailable")
         guard.assert_called_once()
+
+    def test_the_time_limit_is_longer_than_all_the_guards_own_budgets(self):
+        own = [inspect.signature(part).parameters["budget_s"].default for part in (finished.sweep, saves.sweep, share.sweep, share.anywhere)]
+        own += [autopilot.FIRST_AID_BUDGET_S, autopilot.GUARD_DEDUPE_BUDGET_S, autopilot.COMPRESS_BUDGET_S]
+        self.assertGreater(GUARD_LIMIT_S, 1.5 * sum(own))
+
+    def test_a_guard_that_is_ended_twice_in_a_row_is_an_issue_until_one_finishes(self):
+        def about_it():
+            path = self.state / "issues.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+            return [row for row in rows if "guard:ended" in json.dumps(row)]
+
+        with patch("disk_os.cli.external_scan", return_value=False):
+            for told in (False, False, True):  # the third run is the first that can see two ended ones
+                self.assertEqual(bool(about_it()), False)
+                with patch("disk_os.cli.run_guard", side_effect=SystemExit), contextlib.suppress(SystemExit):
+                    self.cli("guard", "--apply")
+                self.assertEqual(bool(about_it()), told)
+            self.assertIn("2 runs in a row", json.dumps(about_it()))
+            with patch("disk_os.cli.run_guard", return_value={"action": "none"}):
+                self.cli("guard", "--apply")
+        self.assertEqual(about_it()[-1]["status"], "solved")
+        self.assertFalse((self.state / autopilot.GUARD_RUNNING).exists())
 
     def test_no_progress_cooldown_skips_refresh_snapshot_in_cli(self):
         with patch("disk_os.cli.external_scan", return_value=False), patch(
