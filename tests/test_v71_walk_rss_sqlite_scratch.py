@@ -196,7 +196,9 @@ class TestScratchAutoResolveAndGlobDupRepos(unittest.TestCase):
 
         # Adopt alpha's entry into archive; partial pass (max_entries=1) only sees beta, so alpha must still resolve
         # because alpha has 0 entries left (0 >= 0) while beta remains open.
-        scratch_mod.adopt_scratch(alpha_entry, pol, self.store, archive=True)
+        pins_path = _write(os.path.join(self.tmp, "move-pins.md"), "# move-pins\n")
+        with mock.patch.dict(os.environ, {"SISO_MOVE_GUARD_DECISIONS": pins_path, "SISO_MOVE_GUARD_ROOTS": self.tmp}):
+            scratch_mod.adopt_scratch(alpha_entry, pol, self.store, archive=True)
         scratch_mod.sweep_scratch(
             pol, self.store, apply=True, max_entries=50, file_issues=True,
             issues_path=self.issues, live_paths=set(), service_refs=set(),
