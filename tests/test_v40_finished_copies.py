@@ -192,6 +192,11 @@ class Finished(Copies):
         os.utime(part, (time.time() - 8 * 3600,) * 2)  # after the fetch, and still past the quiet hours
         self.assertEqual(self.why(path, policy=policy), "ignored-file:app/kit/one/")
         self.idle("kits", 9)
+        index = os.path.join(path, "app", "kit", "index.json")  # git lists a file beside the folders by itself
+        write(index, "edited list")
+        os.utime(index, (time.time() - 8 * 3600,) * 2)
+        self.assertEqual(self.why(path, policy=policy), "ignored-file:app/kit/index.json")
+        self.idle("kits", 9)
         self.assertEqual([row["path"] for row in self.sweep(policy)["removed"]], [path])
         self.assertFalse(os.path.exists(path))
 

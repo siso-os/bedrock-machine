@@ -149,6 +149,8 @@ def _as_fetched(copy: str, name: str, policy: Policy) -> bool:
             entry = os.path.join(copy, rel)
             if os.lstat(entry).st_mtime_ns > fetched:
                 return False
+            if not os.path.isdir(entry):
+                return True
             for cur, dirs, files in os.walk(entry, onerror=_unreadable):
                 if any(os.lstat(os.path.join(cur, one)).st_mtime_ns > fetched for one in (*dirs, *files)):
                     return False
