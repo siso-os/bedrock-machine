@@ -12,8 +12,8 @@ Packages and build output are the same story: two web builds of one project were
 name for those files, so their place in the copy and their size say which are probably the same. `built` in the policy's
 `share` names the folders. A folder with a PostgreSQL database in it is never entered.
 
-Two moments: `born` runs from Git's post-checkout hook, before the command that made the copy returns, and `sweep`
-goes over the copies that were there already.
+Two moments: `born` runs from Git's post-checkout hook, before the command that made the copy returns, and on Linux goes on
+in the background when that was too short. `sweep` goes over the copies that were there already.
 
 Naming folders never ends, though. With all of that on, the same Mac still held 7.1 GiB of large files twice or more: in
 scratch and temporary folders, copied Git packs, one film five times in one build. `anywhere` asks for no name and no
@@ -50,7 +50,8 @@ LARGE_BYTES = 64 * 1024  # `anywhere` reads a little of each file, and this size
 PEEK = 16 * 1024  # from the start and from the end
 HELD_S = 60.0  # how long a list of open files counts as true
 SETTLE_S = 1800.0  # `sweep` leaves a file alone that changed this recently
-BORN_S = 10.0  # a new copy never makes its owner wait longer than this. Large files go first, and `sweep` does the rest
+BORN_S = 10.0  # a new copy never makes its owner wait longer than this. Large files go first, and `_go_on` does the rest
+REST_S = 1800  # for that rest: a copy of 1.6 GB takes minutes on a busy disk
 # A program that has one of these open would go on writing to the file that was swapped out.
 DATABASES = (".sqlite", ".sqlite3", ".db", ".duckdb", ".mdb", "-wal", "-shm", "-journal")
 HOOK = "siso-disk-share"
@@ -574,7 +575,24 @@ def born(copy: str, policy: Policy, store: LeaseStore) -> dict[str, Any]:
             book.db.execute("DELETE FROM births WHERE ts < ?", (int(time.time()) - 30 * 86400,))
             book.db.execute("INSERT INTO births VALUES (?, ?, ?, ?, ?, ?)", (
                 int(time.time()), os.fsencode(copy).hex(), done["files"], done["shared"], done["shared_bytes"], done["seconds"]))
+    if done["later"]:
+        _go_on(copy, os.path.join(os.path.dirname(store.db_path), "share-rest.lock"))
     return done
+
+
+def _go_on(copy: str, lock: str) -> None:
+    """Share the rest of a new copy now, while its owner already works in it. Left to `sweep` it never came (30 Dec, one Mini:
+    47 copies of one repository, each still storing 650 to 717 MB of its own, because a busy disk did 41 of 26,000 files in
+    `BORN_S`). Linux only: there the kernel shares in place, so an open or changing file is safe. In a unit of its own it
+    outlives the command that made the copy; one at a time and at idle priority it does not make a busy disk busier."""
+    if _SYSTEM != "Linux":
+        return
+    tool = os.path.join(os.path.dirname(_script()), "siso-disk")
+    with contextlib.suppress(OSError, subprocess.SubprocessError):  # no systemd here: `sweep` still comes by
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--property=Nice=19", "--property=IOSchedulingClass=idle",
+                        "--property=MemoryMax=512M", "--property=CPUQuota=40%", "flock", lock,
+                        tool, "share", "--apply", "--budget", str(REST_S), copy],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
 
 
 def at_birth() -> int:
