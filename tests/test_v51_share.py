@@ -13,7 +13,7 @@ import time
 import unittest
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
-from tests.only_on import MAC
+from tests.only_on import LINUX, MAC
 from unittest import mock
 
 from disk_os import share
@@ -176,10 +176,45 @@ class Share(Copies):
         first, second = self.add("first"), self.add("second")
         share.born(first, self.policy, self.store)
         clock = iter([0.0, 0.0, 99.0, 99.0, 99.0])
-        with mock.patch("disk_os.share.time.monotonic", side_effect=lambda: next(clock)):
+        with mock.patch("disk_os.share.time.monotonic", side_effect=lambda: next(clock)), mock.patch("disk_os.share._go_on") as go_on:
             done = share.born(second, self.policy, self.store)
         self.assertEqual((done["shared"], done["later"]), (1, True))
         self.assertTrue(self.one_on_disk("huge.txt", first, second))
+        self.assertEqual([call.args[0] for call in go_on.call_args_list], [os.path.realpath(second)])
+        with mock.patch("disk_os.share._go_on") as go_on:  # nothing left to do, so nothing is started
+            share.born(self.add("third"), self.policy, self.store)
+        go_on.assert_not_called()
+
+    @LINUX
+    def test_the_rest_of_a_new_copy_is_shared_while_its_owner_works_in_it(self) -> None:
+        self.switch_on()
+        subprocess.run(["git", "config", "--global", f"hook.{share.HOOK}.enabled", "false"], check=True)
+        first, second = self.add("first"), self.add("second")  # as if the time was up before the first file
+        write(os.path.join(second, "deep/er/big.txt"), "the owner's own words" + BIG)
+        before = self.seen(second)
+        ran = []
+
+        def unit(argv: list[str], **_kw: object) -> subprocess.CompletedProcess:
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch("disk_os.share.subprocess.run", side_effect=unit):
+            share._go_on(second, os.path.join(self.tmp, "rest.lock"))
+        (argv,) = ran
+        self.assertEqual(argv[:2], ["systemd-run", "--user"])  # outlives the command that made the copy
+        self.assertNotIn("--property=IOSchedulingClass=idle", argv)  # it never ends on a busy disk
+        run = argv[argv.index("flock"):]
+        self.assertTrue(os.access(run[2], os.X_OK), run)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["share", "--apply", first]), 0)
+            self.assertEqual(main(run[3:]), 0)
+        self.assertTrue(self.one_on_disk("big.txt", first, second))
+        self.assertFalse(self.one_on_disk("deep/er/big.txt", first, second))
+        self.assertEqual(self.seen(second), before)
+
+    def test_a_machine_without_systemd_still_makes_copies(self) -> None:
+        with mock.patch("disk_os.share._SYSTEM", "Linux"), mock.patch("disk_os.share.subprocess.run", side_effect=FileNotFoundError):
+            share._go_on(self.root, os.path.join(self.tmp, "rest.lock"))
 
     def test_an_ordinary_checkout_and_a_copy_elsewhere_are_left_alone(self) -> None:
         self.switch_on()

@@ -550,6 +550,7 @@ class GuardTests(unittest.TestCase):
         self.assertIn(f"TimeoutStartSec={GUARD_LIMIT_S}", svc)
         self.assertNotIn("MemoryHigh", svc)
         self.assertIn("MemoryMax=512M", svc)
+        self.assertNotIn("IOSchedulingClass=idle", svc)  # it got nothing done on a busy disk, which is when it matters
         timer = units["siso-disk-guard.timer"]
         self.assertIn("OnUnitInactiveSec=30min", timer)  # counts from the end of a run, so two never touch
         self.assertIn("OnActiveSec=30min", timer)  # the first run after a start: a service that never ran has no end
