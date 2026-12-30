@@ -3120,6 +3120,8 @@ def run_guard(
         out["cooldown_left_s"] = int(pause - (time.time() - last))
         if "sweep" not in (tmp_out or {}):
             out["cleared_tmp"] = _clear_tmp(policy, store, tmp_every)
+        if any(part in out for part in ("first_aid", "finished", "saves", "share", "share_anywhere")):  # slow too: once 27 minutes for nothing
+            _rest_unless_it_helped(state_dir, now_free() - start_free, now_free(), out)
         return out
     held = holders_in_words(index_db_path, policy, store) if index_db_path else ""
     why = index_db_path and nothing_to_free(

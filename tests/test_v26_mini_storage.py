@@ -517,6 +517,21 @@ class GuardTests(unittest.TestCase):
                 _rest_unless_it_helped(self.tmp, freed, 20 * gib, {"finished": finished})
                 self.assertEqual(os.path.exists(note), rests)
 
+    def test_slow_parts_that_ran_without_the_cycle_and_freed_nothing_rest_too(self) -> None:
+        # The cycle had its own pause, and looking at every working copy still took 27 minutes, run after run.
+        self.policy = Policy(policy_source=os.path.join(self.tmp, "policy.json"), finished_copies={"landed_hours": 6})
+        with open(os.path.join(self.tmp, "guard-last-escalation"), "w", encoding="utf-8") as fh:
+            fh.write("now")
+        looked = {"removed": [], "stopped": True}  # cut off before the end, so it is due again at once
+        start = time.time()
+        with mock.patch("disk_os.autopilot.run_autopilot", side_effect=AssertionError("the cycle has its pause")), \
+             mock.patch("disk_os.autopilot.sweep_finished", return_value=looked) as slow, \
+             mock.patch("disk_os.autopilot.usage.watch", return_value={}), \
+             mock.patch("disk_os.autopilot.time", wraps=time) as clock:
+            for hours in (0, 0.5, 1):
+                self.assertEqual(self._guard_at(clock, hours, 24, start)["action"], "cooldown")
+        self.assertEqual(slow.call_count, 1)
+
     def test_a_deferred_cycle_rests_too(self) -> None:
         # Dedupe waits while memory is short. That is when another heavy run hurts most.
         deferred = {"summary": {"df_free_after_bytes": 31 * 1024**3, "net_free_bytes": 0,
