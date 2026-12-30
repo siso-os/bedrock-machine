@@ -73,11 +73,11 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **1177** tests across **90** files (**1128** shared · **24** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated Python test suite (Linux + macOS CI parity) | **1178** tests across **90** files (**1129** shared · **24** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Native helpers & Rust workspace crates | **2** Rust crates ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), [`siso-uptime-agent`](core/native/uptime-agent/Cargo.toml), **91** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![forbid(unsafe_code)]` | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Shipped surface & kernel boundary fence | **18** `bin/` commands + **4** core module CLIs (**22** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
-| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.45.2** (`c1069667453f`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
+| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.46.4** (`2c1d567b1250`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
 | Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`20.04 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 <!-- frontdoor-counts:end -->
@@ -108,7 +108,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | [`core/`](core/disk_os) | **108** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **2** Rust crates (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | **8** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
 | [`bin/`](bin) | **18** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **1177** Python tests across **90** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`tests/`](tests) | **1178** Python tests across **90** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 <!-- frontdoor-counts:end:architecture -->
@@ -184,7 +184,7 @@ so use `KillMode=process` under systemd, as [siso-uptime-agent.service](ops/syst
 ## Run the Tests
 
 <!-- frontdoor-counts:start:bedrock-pin -->
-For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.45.2](https://github.com/siso-os/siso-ecosystem/tree/v3.45.2) (`c1069667453f`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
+For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.46.4](https://github.com/siso-os/siso-ecosystem/tree/v3.46.4) (`2c1d567b1250`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
 <!-- frontdoor-counts:end:bedrock-pin -->
 
 ```bash
