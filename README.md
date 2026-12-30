@@ -77,7 +77,7 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 | Native helpers & Rust workspace crates | **1** Rust crate ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), **51** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![deny(unsafe_code)]` | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Shipped surface & kernel boundary fence | **16** `bin/` commands + **4** core module CLIs (**20** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
-| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **3** pinned upstream sources | Zero-drift Bedrock **v3.44.0** (`53058cb91eb7`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
+| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **3** pinned upstream sources | Zero-drift Bedrock **v3.45.0** (`125c049ebdee`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
 | Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`20.04 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 <!-- frontdoor-counts:end -->
@@ -180,7 +180,7 @@ some-service 2>&1 | core/native/log-scrub/target/release/siso-log-scrub
 ## Run the Tests
 
 <!-- frontdoor-counts:start:bedrock-pin -->
-For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.44.0](https://github.com/siso-os/siso-ecosystem/tree/v3.44.0) (`53058cb91eb7`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
+For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.45.0](https://github.com/siso-os/siso-ecosystem/tree/v3.45.0) (`125c049ebdee`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
 <!-- frontdoor-counts:end:bedrock-pin -->
 
 ```bash
