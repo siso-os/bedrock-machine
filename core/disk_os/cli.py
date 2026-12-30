@@ -99,6 +99,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str | None]] = {
     "save_unsaved": ("disk_os.autopilot", "save_unsaved"),
     "send_digest": ("disk_os.autopilot", "send_digest"),
     "sound_alarm": ("disk_os.autopilot", "sound_alarm"),
+    "told_when_ended": ("disk_os.autopilot", "told_when_ended"),
     "sweep_finished": ("disk_os.autopilot", "sweep_finished"),
     "worktree_activity_ns": ("disk_os.autopilot", "worktree_activity_ns"),
     "Workload": ("disk_os.capacity", "Workload"),
@@ -1767,6 +1768,7 @@ def _cmd_guard(args: argparse.Namespace, policy: Policy, db_path: str, state_db:
             except BlockingIOError:
                 free = det_engine("/").fs_health("/").df_free_bytes
                 return {"free_bytes": free, "floor_bytes": lines[0], "below_floor": free < lines[0], "action": "another-guard-is-at-work"}
+            alone.enter_context(_lazy("told_when_ended")(store))
         while True:
             data = _lazy("run_guard")(
                 policy, store, floor_gib=floor, apply=args.apply, cooldown_hours=args.cooldown_hours,
