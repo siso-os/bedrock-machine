@@ -12,6 +12,7 @@ import subprocess
 from typing import Any
 
 from disk_os.policy import Policy
+from disk_os.scanner import _expand_worktree_roots
 
 _GIT_TIMEOUT_S = 15.0
 _REMOTE_SUFFIX_RE = re.compile(r"\.git/?$")
@@ -77,7 +78,7 @@ def audit_duplicate_repos(policy: Policy, *, apply: bool = False) -> dict[str, A
                 misplaced.append(path)
 
     kept = [os.path.realpath(os.path.expanduser(path)) for path in policy.sacred_paths]
-    for root in map(os.path.realpath, map(os.path.expanduser, policy.worktree_roots)):
+    for root in map(os.path.realpath, _expand_worktree_roots(policy.worktree_roots)):
         for path in _folders(root):  # either a copy, or a folder of copies of one repository
             if clone(path) or os.path.isfile(os.path.join(path, ".git")):
                 continue

@@ -1786,14 +1786,23 @@ def optimize_audit(policy: Policy, usage_folder: str | None = None, budget_s: fl
         if not info:
             continue
         total_db = info["main_bytes"] + info["wal_bytes"]
-        if total_db >= 2 * 1024**3 or info["freelist_bytes"] >= 256 * 1024**2:
+        limit_bytes = policy.sqlite_limit_bytes(db_path)
+        if (
+            total_db >= limit_bytes
+            or info["freelist_bytes"] >= 256 * 1024**2
+            or info["wal_bytes"] >= 512 * 1024**2
+        ):
             findings.append(
                 {
                     "fingerprint": f"sqlite:oversized:{os.path.basename(db_path)}",
                     "severity": "WARN",
                     "category": "sqlite",
                     "title": f"SQLite DB {os.path.basename(db_path)} is {total_db / (1024**3):.2f} GiB",
-                    "detail": f"Path={db_path}, WAL={info['wal_bytes'] / (1024**2):.1f} MiB, freelist={info['freelist_bytes'] / (1024**2):.1f} MiB.",
+                    "detail": (
+                        f"Path={db_path}, limit={limit_bytes / (1024**3):.1f} GiB, "
+                        f"WAL={info['wal_bytes'] / (1024**2):.1f} MiB, "
+                        f"freelist={info['freelist_bytes'] / (1024**2):.1f} MiB."
+                    ),
                     "recommended_fix": "Schedule retention pruning + safe local `VACUUM INTO` during app maintenance window (never ship mixed-tenant DBs off-machine).",
                     "estimated_reclaim_bytes": info["freelist_bytes"],
                 }

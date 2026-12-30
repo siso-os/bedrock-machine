@@ -669,7 +669,11 @@ def sweep_scratch(
     service_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """One INV-24 pass over every scratch root. Dry-run proves and plans; apply writes packs and quarantines."""
-    from disk_os.tracker import open_or_bump_issue  # local: tracker is optional for library callers
+    from disk_os.tracker import (  # local: tracker is optional for library callers
+        auto_resolve_cleared_fingerprints,
+        list_issues,
+        open_or_bump_issue,
+    )
 
     now = time.time() if now is None else now
     deadline = (time.monotonic() + max(0.0, budget_s)) if budget_s is not None else None
@@ -689,7 +693,15 @@ def sweep_scratch(
     stopped = False
     last_examined: str | None = None
 
-    batch = _next_batch(discover_scratch_entries(policy, store=store, live=live), policy, store, max_entries)
+    all_entries = discover_scratch_entries(policy, store=store, live=live)
+    total_by_tenant: dict[str, int] = {}
+    for root in policy.scratch_roots:
+        total_by_tenant.setdefault(house_label(house_for_path(root)), 0)
+    for item in all_entries:
+        t = house_label(house_for_path(item["root"]))
+        total_by_tenant[t] = total_by_tenant.get(t, 0) + 1
+    examined_by_tenant: dict[str, int] = {}
+    batch = _next_batch(all_entries, policy, store, max_entries)
     for item in batch:
         if deadline is not None and time.monotonic() > deadline:
             stopped = True
@@ -698,6 +710,7 @@ def sweep_scratch(
         last_examined = real
         house = house_for_path(root)
         tenant = house_label(house)
+        examined_by_tenant[tenant] = examined_by_tenant.get(tenant, 0) + 1
         level, why = policy.classify(real)
         if level == "L0":
             held.append({"path": real, "reason": f"L0:{why}"})
@@ -849,6 +862,21 @@ def sweep_scratch(
                 machine=machine, opened_by="autopilot", local_path=issues_path,
             )
             issues.append(iss["id"])
+        clean_labels = {
+            label
+            for label, total_cnt in total_by_tenant.items()
+            if not stopped and examined_by_tenant.get(label, 0) >= total_cnt and unbacked.get(label, 0) == 0
+        }
+        if clean_labels:
+            open_unbacked = {
+                str(row.get("fingerprint", ""))
+                for row in list_issues(status="open", local_path=issues_path)
+                if str(row.get("fingerprint", "")).startswith("scratch:unbacked:")
+            }
+            keep_fps = {
+                fp for fp in open_unbacked if fp[len("scratch:unbacked:"):] not in clean_labels
+            }
+            auto_resolve_cleared_fingerprints(keep_fps, ("scratch:unbacked:",), local_path=issues_path)
     return {
         "dry_run": not apply,
         "reaped_count": len(reaped),

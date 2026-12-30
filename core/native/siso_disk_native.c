@@ -289,6 +289,65 @@ static inline double stat_mtime_sec(const struct stat *st) {
 }
 
 static inline uint64_t process_rss_bytes(void) {
+#if defined(__linux__)
+    /*
+     * On Linux, fork() copies the parent's hiwater_rss into the child's
+     * signal->maxrss and execve() does not reset getrusage(RUSAGE_SELF).ru_maxrss
+     * below the parent's peak. Reading VmHWM (with VmRSS/statm fallback) from
+     * /proc/self/status measures this process's own mm_struct after execve().
+     */
+    int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[4096];
+        size_t total = 0;
+        while (total + 1 < sizeof(buf)) {
+            ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+        }
+        close(fd);
+        buf[total] = '\0';
+        const char *keys[2] = {"VmHWM:", "VmRSS:"};
+        for (int k = 0; k < 2; k++) {
+            const char *p = buf;
+            size_t klen = strlen(keys[k]);
+            while (p && *p) {
+                if (strncmp(p, keys[k], klen) == 0) {
+                    const char *v = p + klen;
+                    while (*v == ' ' || *v == '\t') v++;
+                    if (isdigit((unsigned char)*v)) {
+                        char *end = NULL;
+                        unsigned long long kib = strtoull(v, &end, 10);
+                        if (end != v && kib > 0) {
+                            return (uint64_t)kib * 1024ULL;
+                        }
+                    }
+                    break;
+                }
+                const char *nl = strchr(p, '\n');
+                p = nl ? (nl + 1) : NULL;
+            }
+        }
+    }
+    int sfd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (sfd >= 0) {
+        char sbuf[128];
+        ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+        close(sfd);
+        if (sn > 0) {
+            sbuf[sn] = '\0';
+            unsigned long long size_p = 0, res_p = 0;
+            if (sscanf(sbuf, "%llu %llu", &size_p, &res_p) == 2 && res_p > 0) {
+                long ps = sysconf(_SC_PAGESIZE);
+                if (ps > 0) return (uint64_t)res_p * (uint64_t)ps;
+            }
+        }
+    }
+#endif
     struct rusage ru;
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
 #if defined(__APPLE__)
