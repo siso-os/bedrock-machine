@@ -12,18 +12,19 @@ const clean = checkPins('.', pins);
 assert.ok(clean.ok, JSON.stringify(clean.errors));
 assert.equal(clean.observations.length, 3);
 
-// Downgrade each reusable workflow and the engine checkout independently.
+// Each reusable workflow and the engine checkout alone on another commit: one pin that differs is red, older or newer.
+const other = pins.latest.replace(/./g, (c) => (c === '0' ? '1' : '0'));
 const dir = mkdtempSync(join(tmpdir(), 'pin-drift-'));
 try {
   const file = join(dir, workflow);
   mkdirSync(dirname(file), { recursive: true });
   for (const prefix of ['basics.yml@', 'ci-fast.yml@', 'ref: ']) {
-    const drift = source.replace(prefix + pins.latest, prefix + pins.history[1]);
+    const drift = source.replace(prefix + pins.latest, prefix + other);
     assert.notEqual(drift, source, `Missing pin after ${prefix}`);
     writeFileSync(file, drift);
     const result = checkPins(dir, pins);
     assert.equal(result.ok, false);
-    assert.deepEqual(result.errors.map(error => error.code), ['pin-skew']);
+    assert.deepEqual(result.errors.map(error => error.code), ['unknown-pin']);
   }
 } finally {
   rmSync(dir, { recursive: true, force: true });

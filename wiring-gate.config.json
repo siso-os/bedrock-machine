@@ -1,17 +1,6 @@
 {
   "pins": {
     "latest": "0e57bc11670e9abba7e4dbe3eeb4cf469dbddd33",
-    "history": [
-      "0e57bc11670e9abba7e4dbe3eeb4cf469dbddd33",
-      "125c049ebdeeb74953c2082ca0ca5357588f6b5b",
-      "53058cb91eb78fe8f1d97c42eca2bf6607f57135",
-      "0994ba8267f9dfbfe2aa50d52ba77b9a51a16cda",
-      "ad465b4251ffade4479137c6e82e5ca28a39e340",
-      "2f6c72cc5805030b5deb688044a4294c827d2474",
-      "768d7af332423485934ad2e7d4174c7f9711da9e",
-      "caf3a997c86bc40a1b6612d9d154b42df2e3883f",
-      "e12f35f494dbba9f74b11910ec65fbd887cfbbde"
-    ],
     "max_drift": 0,
     "consumers": [
       {
