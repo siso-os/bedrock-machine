@@ -25,7 +25,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -669,7 +671,11 @@ def sweep_scratch(
     service_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """One INV-24 pass over every scratch root. Dry-run proves and plans; apply writes packs and quarantines."""
-    from disk_os.tracker import open_or_bump_issue  # local: tracker is optional for library callers
+    from disk_os.tracker import (  # local: tracker is optional for library callers
+        auto_resolve_cleared_fingerprints,
+        list_issues,
+        open_or_bump_issue,
+    )
 
     now = time.time() if now is None else now
     deadline = (time.monotonic() + max(0.0, budget_s)) if budget_s is not None else None
@@ -689,7 +695,15 @@ def sweep_scratch(
     stopped = False
     last_examined: str | None = None
 
-    batch = _next_batch(discover_scratch_entries(policy, store=store, live=live), policy, store, max_entries)
+    all_entries = discover_scratch_entries(policy, store=store, live=live)
+    total_by_tenant: dict[str, int] = {}
+    for root in policy.scratch_roots:
+        total_by_tenant.setdefault(house_label(house_for_path(root)), 0)
+    for item in all_entries:
+        t = house_label(house_for_path(item["root"]))
+        total_by_tenant[t] = total_by_tenant.get(t, 0) + 1
+    examined_by_tenant: dict[str, int] = {}
+    batch = _next_batch(all_entries, policy, store, max_entries)
     for item in batch:
         if deadline is not None and time.monotonic() > deadline:
             stopped = True
@@ -698,6 +712,7 @@ def sweep_scratch(
         last_examined = real
         house = house_for_path(root)
         tenant = house_label(house)
+        examined_by_tenant[tenant] = examined_by_tenant.get(tenant, 0) + 1
         level, why = policy.classify(real)
         if level == "L0":
             held.append({"path": real, "reason": f"L0:{why}"})
@@ -849,6 +864,21 @@ def sweep_scratch(
                 machine=machine, opened_by="autopilot", local_path=issues_path,
             )
             issues.append(iss["id"])
+        clean_labels = {
+            label
+            for label, total_cnt in total_by_tenant.items()
+            if not stopped and examined_by_tenant.get(label, 0) >= total_cnt and unbacked.get(label, 0) == 0
+        }
+        if clean_labels:
+            open_unbacked = {
+                str(row.get("fingerprint", ""))
+                for row in list_issues(status="open", local_path=issues_path)
+                if str(row.get("fingerprint", "")).startswith("scratch:unbacked:")
+            }
+            keep_fps = {
+                fp for fp in open_unbacked if fp[len("scratch:unbacked:"):] not in clean_labels
+            }
+            auto_resolve_cleared_fingerprints(keep_fps, ("scratch:unbacked:",), local_path=issues_path)
     return {
         "dry_run": not apply,
         "reaped_count": len(reaped),
@@ -866,6 +896,67 @@ def sweep_scratch(
         "held": held[:50],
         "stopped": stopped,
     }
+
+
+_BTRFS_IOC_FS_INFO = 0x8400941F
+
+
+def _btrfs_fsid(path: str) -> bytes | None:
+    """Return the 16-byte Btrfs filesystem UUID for `path` on Linux, or None if not Btrfs."""
+    if sys.platform != "linux":
+        return None
+    import fcntl
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | o_dir | o_nofollow)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf)
+        fsid = bytes(buf[16:32])
+        return fsid if any(fsid) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _move_across_btrfs_subvol(parent: str, real: str, archive_root: str, dest: str, st: os.stat_result) -> None:
+    """Copy a scratch entry into a sibling Btrfs subvolume on the same filesystem, promote atomically, then unlink."""
+    stage = os.path.join(archive_root, f".adopt-{os.getpid()}-{time.time_ns()}")
+    promoted = False
+    try:
+        subprocess.run(
+            ["cp", "-a", "--reflink=auto", "--no-target-directory", "--", real, stage],
+            check=True, capture_output=True, text=True,
+        )
+        cur = os.lstat(real)
+        if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+            raise FsOpError(f"source changed during subvolume copy: {real}", 4)
+        stage_st = os.lstat(stage)
+        if stat.S_ISDIR(stage_st.st_mode):
+            safe_rename(archive_root, os.path.basename(stage), archive_root, os.path.basename(dest), stage_st.st_dev, stage_st.st_ino)
+        else:
+            os.link(stage, dest)
+            os.unlink(stage)
+        promoted = True
+    except BaseException:
+        if not promoted and os.path.lexists(stage):
+            if os.path.isdir(stage) and not os.path.islink(stage):
+                shutil.rmtree(stage, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(stage)
+                except OSError:
+                    pass
+        raise
+    if stat.S_ISDIR(st.st_mode):
+        safe_rmdir_beneath(parent, os.path.basename(real), st.st_dev, st.st_ino)
+    else:
+        os.unlink(real)
 
 
 def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = True) -> dict[str, Any]:
@@ -890,15 +981,24 @@ def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = 
     st = os.lstat(real)
     archive_root = os.path.join(house, "_data", "archive")
     os.makedirs(archive_root, mode=0o755, exist_ok=True)
-    if os.lstat(archive_root).st_dev != st.st_dev:
-        raise SafetyRefusal("archive root is on a different device (EXDEV)", 2)
+    archive_st = os.lstat(archive_root)
+    same_dev = archive_st.st_dev == st.st_dev
+    if not same_dev:
+        src_fsid = _btrfs_fsid(parent)
+        dst_fsid = _btrfs_fsid(archive_root)
+        if not (src_fsid and dst_fsid and src_fsid == dst_fsid):
+            raise SafetyRefusal("archive root is on a different device (EXDEV)", 2)
     dest = unique_dir(archive_root, f"{time.strftime('%Y-%m-%d')}-{slugify(os.path.basename(real))}")
-    safe_rename(parent, os.path.basename(real), archive_root, os.path.basename(dest), st.st_dev, st.st_ino)
+    if same_dev:
+        safe_rename(parent, os.path.basename(real), archive_root, os.path.basename(dest), st.st_dev, st.st_ino)
+        move_proof: dict[str, Any] = {"check": "renameat2-noreplace", "dev": st.st_dev, "ino": st.st_ino}
+    else:
+        _move_across_btrfs_subvol(parent, real, archive_root, dest, st)
+        move_proof = {"check": "btrfs-subvol-reflink-move", "src_dev": st.st_dev, "dst_dev": archive_st.st_dev, "ino": st.st_ino}
     rcpt = store.record_receipt(
         tenant=house_label(house), action="ADOPT_SCRATCH_ARCHIVE", level="L3", path=real,
         dest_kind="house-archive", dest_ref=dest, restore_cmd=f"mv {dest} {real}",
-        proofs=[{"check": "declared-scratch-root"}, {"check": "no-lease-no-live-process"},
-                {"check": "renameat2-noreplace", "dev": st.st_dev, "ino": st.st_ino}],
+        proofs=[{"check": "declared-scratch-root"}, {"check": "no-lease-no-live-process"}, move_proof],
     )
     return {"path": real, "archived_to": dest, "receipt_id": rcpt["receipt_id"]}
 

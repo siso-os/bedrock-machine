@@ -67,6 +67,8 @@ class Policy:
     scratch_roots: tuple[str, ...] = field(default_factory=tuple)
     archive_roots: tuple[str, ...] = field(default_factory=tuple)
     sqlite_watches: tuple[str, ...] = field(default_factory=tuple)
+    # Per-DB size alert thresholds in GiB for watched SQLite DBs: {"~/path/db.sqlite": 28.0}. Default: 2.0 GiB.
+    sqlite_limits: tuple[tuple[str, float], ...] = ()
     package_stores: tuple[str, ...] = field(default_factory=tuple)
     # Globs matching dirs whose children are single agent sessions (see disk_os/ephemeral.py).
     ephemeral_roots: tuple[str, ...] = field(default_factory=tuple)
@@ -152,6 +154,14 @@ class Policy:
             if key == name:
                 return pats
         return ()
+
+    def sqlite_limit_bytes(self, db_path: str, default_gib: float = 2.0) -> int:
+        """Agreed size alert threshold in bytes for a watched SQLite DB (default 2 GiB)."""
+        norm = _expand(db_path)
+        for path, limit_gib in self.sqlite_limits:
+            if path == norm:
+                return int(limit_gib * (1024**3))
+        return int(default_gib * (1024**3))
 
     @classmethod
     def load(cls, explicit_path: str | os.PathLike[str] | None = None, *, strict: bool = False) -> Policy:
@@ -417,6 +427,22 @@ class Policy:
             if not isinstance(raw_core_manifest, dict):
                 raise ValueError("core_manifest must be an object")
             core_manifest = dict(raw_core_manifest)
+        raw_sqlite_limits = raw.get("sqlite_limits")
+        sqlite_limits: list[tuple[str, float]] = []
+        if raw_sqlite_limits is not None:
+            if not isinstance(raw_sqlite_limits, dict):
+                raise ValueError("sqlite_limits must be an object mapping DB paths to positive GiB numbers")
+            for raw_p, raw_lim in raw_sqlite_limits.items():
+                if (
+                    not isinstance(raw_p, str)
+                    or not raw_p.strip()
+                    or isinstance(raw_lim, bool)
+                    or not isinstance(raw_lim, (int, float))
+                    or not math.isfinite(float(raw_lim))
+                    or float(raw_lim) <= 0
+                ):
+                    raise ValueError("sqlite_limits entries must map non-empty DB paths to finite numbers > 0")
+                sqlite_limits.append((_expand(raw_p.strip()), float(raw_lim)))
         raw_use_catalog = raw.get("use_catalog_defaults", True)
         if not isinstance(raw_use_catalog, bool):
             raise ValueError("use_catalog_defaults must be a boolean")
@@ -469,6 +495,7 @@ class Policy:
             scratch_roots=_paths("scratch_roots"),
             archive_roots=_paths("archive_roots"),
             sqlite_watches=_paths("sqlite_watches"),
+            sqlite_limits=tuple(sqlite_limits),
             package_stores=_paths("package_stores"),
             ephemeral_roots=ephemeral,
             plugin_roots=plugin_roots,
