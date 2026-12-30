@@ -2,15 +2,19 @@
 nothing else about what is kept changes."""
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 from disk_os import tmpwatch
+from disk_os.cli import main
 from disk_os.policy import Policy
 from disk_os.scratch import is_regenerable_rel
 
@@ -54,6 +58,17 @@ class ShortDisk(unittest.TestCase):
 
     def why(self, res: dict, path: str) -> str:
         return next((row["reason"] for row in res["held"] if row["path"] == path), "")
+
+    def test_the_tmp_command_answers_when_the_policy_leaves_out_shared_memory(self) -> None:
+        policy, db = (os.path.join(self.house, name) for name in ("policy.json", "state.sqlite"))
+        with open(policy, "w", encoding="utf-8") as fh:
+            json.dump({"schema": "siso-disk.policy.v1", "tmp_roots": [self.root]}, fh)
+        out = io.StringIO()
+        with mock.patch("disk_os.reapers.reap_orphaned_headless_browsers", return_value={"detected_count": 0}), \
+                redirect_stdout(out):
+            rc = main(["--policy", policy, "--state-db", db, "tmp", "--json"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual([row["path"] for row in json.loads(out.getvalue())["data"]["health"]], [self.root])
 
     def test_a_large_idle_folder_goes_only_from_a_short_disk(self) -> None:
         path = self.folder("review")

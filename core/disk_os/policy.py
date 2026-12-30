@@ -369,6 +369,12 @@ class Policy:
                      finished.get("saved_hours", 1)]
             if not all(type(h) in (int, float) and h > 0 for h in hours):
                 raise ValueError("finished_copies needs landed_hours, and hours are numbers above zero")
+            fetched = finished.get("fetched", [])
+            if not isinstance(fetched, list) or not all(
+                    isinstance(one, dict) and set(one) == {"folder", "stamp"}
+                    and all(isinstance(rel, str) and rel and not os.path.isabs(rel) and ".." not in rel.split("/")
+                            for rel in one.values()) for one in fetched):
+                raise ValueError("finished_copies.fetched is a list of {folder, stamp}, both paths inside a copy")
         share = raw.get("share") or {}
         built, folders = share.get("built", []), share.get("folders", [])
         if share and not (isinstance(share.get("roots"), list) and type(share.get("min_kib", 16)) is int and share.get("min_kib", 16) >= 4

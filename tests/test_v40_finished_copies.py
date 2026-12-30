@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import tempfile
 import time
 import unittest
 from contextlib import closing, redirect_stdout
@@ -174,6 +175,34 @@ class Finished(Copies):
         self.assertEqual(self.why(path), "not-on-the-remote")
         os.rename(self.remote, self.remote + ".off")
         self.assertEqual(self.why(path), "the-remote-did-not-answer")
+
+    def test_a_fetched_folder_goes_only_while_nothing_in_it_is_newer_than_its_stamp(self) -> None:
+        policy = replace(self.policy, finished_copies={
+            **self.policy.finished_copies, "fetched": [{"folder": "app/kit", "stamp": "app/.kit-stamp"}]})
+        write(os.path.join(self.main, ".git", "info", "exclude"), "/app/kit/*\n/app/.kit-stamp\n")
+        path = self.copy("kits")
+        part, stamp = os.path.join(path, "app", "kit", "one", "a.tsx"), os.path.join(path, "app", ".kit-stamp")
+        write(part, "as fetched")
+        self.idle("kits", 9)
+        self.assertEqual(self.why(path, policy=policy), "ignored-file:app/kit/one/", "no stamp proves nothing")
+        write(stamp, "pinned tree")
+        self.idle("kits", 9)
+        self.assertEqual(self.why(path), "ignored-file:app/.kit-stamp", "the policy must name the folder")
+        write(part, "somebody's edit")
+        os.utime(part, (time.time() - 8 * 3600,) * 2)  # after the fetch, and still past the quiet hours
+        self.assertEqual(self.why(path, policy=policy), "ignored-file:app/kit/one/")
+        self.idle("kits", 9)
+        self.assertEqual([row["path"] for row in self.sweep(policy)["removed"]], [path])
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_fetched_folder_that_leaves_the_copy_is_refused_by_the_policy(self) -> None:
+        for bad in ({"folder": "../kit", "stamp": "s"}, {"folder": "/kit", "stamp": "s"}, {"folder": "kit"}, "kit"):
+            with self.subTest(bad), tempfile.TemporaryDirectory() as top:
+                file = os.path.join(top, "policy.json")
+                write(file, json.dumps({"schema": "siso-disk.policy.v1",
+                                        "finished_copies": {"landed_hours": 6, "fetched": [bad]}}))
+                with self.assertRaisesRegex(ValueError, "fetched"):
+                    Policy.load(file, strict=True)
 
     def test_unsaved_work_and_anything_that_cannot_be_rebuilt_stays(self) -> None:
         path = self.copy("busy")
