@@ -2592,6 +2592,13 @@ URGENT_SURVEY_S = 6 * 3600.0  # between surveys there: they took up to half an h
 FIRST_AID_S = 900.0  # between rounds of storing the largest files compressed, there
 URGENT_TMP_S = 1800.0  # between sweeps of temporary folders there, instead of an hour
 DIGEST_STAMP = "guard-last-digest"
+BTRFS_BALANCE_STAMP = "guard-last-btrfs-balance"
+BTRFS_UNALLOC_LOW_BYTES = 5 * 1024**3  # below 5 GiB unallocated, Btrfs risks ENOSPC even with tens of GiB df free
+BTRFS_BALANCE_MIN_FREE_BYTES = 10 * 1024**3  # never start a balance without workspace headroom
+BTRFS_BALANCE_COOLDOWN_S = 3 * 3600.0
+BTRFS_BALANCE_DUSAGE = 10
+BTRFS_BALANCE_LIMIT = 4
+BTRFS_BALANCE_TIMEOUT_S = 120.0
 
 
 TMPFS_MEM_TRIGGER_PCT = 50.0
@@ -2690,6 +2697,93 @@ def _due(store: LeaseStore, name: str, every_s: float) -> bool:
     with open(stamp, "w", encoding="utf-8") as fh:
         fh.write(str(int(time.time())))
     return True
+
+
+def guard_btrfs_unallocated(
+    health: Any,
+    store: LeaseStore,
+    apply: bool,
+    mount: str = "/",
+    issues_path: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any] | None:
+    """Reclaim nearly-empty Btrfs data chunks when unallocated space drops below 5 GiB.
+
+    Btrfs can hit ENOSPC with 25+ GiB reported free by `df` when `unallocated_bytes` runs dry and
+    `dynamic_reclaim=0`. Keeps the work bounded (`-dusage=10,limit=4`, 120s timeout, 3h cooldown)
+    and refuses when `df_free_bytes < 10 GiB`.
+    """
+    if getattr(health, "engine", None) != "btrfs":
+        return None
+    unalloc = int(getattr(health, "unallocated_bytes", 0))
+    df_free = int(getattr(health, "df_free_bytes", 0))
+    out: dict[str, Any] = {
+        "mount": mount,
+        "unallocated_bytes": unalloc,
+        "threshold_bytes": BTRFS_UNALLOC_LOW_BYTES,
+    }
+    if unalloc >= BTRFS_UNALLOC_LOW_BYTES:
+        out["action"] = "none"
+        if apply:
+            auto_resolve_cleared_fingerprints(set(), ("guard:btrfs-balance-failed",), issues_path)
+        return out
+    if df_free < BTRFS_BALANCE_MIN_FREE_BYTES:
+        out["action"] = "skipped-low-free"
+        out["df_free_bytes"] = df_free
+        return out
+    if not apply:
+        out["action"] = "would-balance"
+        return out
+    state_dir = os.path.dirname(store.db_path)
+    stamp = os.path.join(state_dir, BTRFS_BALANCE_STAMP)
+    now = time.time()
+    try:
+        last = os.lstat(stamp).st_mtime
+    except OSError:
+        last = 0.0
+    if now - last < BTRFS_BALANCE_COOLDOWN_S:
+        out["action"] = "cooldown"
+        out["cooldown_left_s"] = int(BTRFS_BALANCE_COOLDOWN_S - (now - last))
+        return out
+    prefix = [] if getattr(os, "geteuid", lambda: 1)() == 0 else ["sudo", "-n"]
+    cmd = [*prefix, "btrfs", "balance", "start", f"-dusage={BTRFS_BALANCE_DUSAGE},limit={BTRFS_BALANCE_LIMIT}", mount]
+    exec_fn = runner or subprocess.run
+    err = ""
+    try:
+        with run_lock(os.path.join(state_dir, "heavy.lock")):
+            done = exec_fn(cmd, capture_output=True, text=True, timeout=BTRFS_BALANCE_TIMEOUT_S, check=False)
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout or "").strip()[:200]
+                err = f"exit {done.returncode}: {detail}" if detail else f"exit {done.returncode}"
+    except subprocess.TimeoutExpired:
+        err = f"timed out after {int(BTRFS_BALANCE_TIMEOUT_S)}s"
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            exec_fn([*prefix, "btrfs", "balance", "cancel", mount], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError, FsOpError) as exc:
+        err = str(exc)[:200]
+    with contextlib.suppress(OSError), open(stamp, "w", encoding="utf-8") as fh:
+        fh.write(str(int(time.time())))
+    if err:
+        out["action"] = "failed"
+        out["error"] = err
+        out["issue"] = open_or_bump_issue(
+            title=f"Btrfs unallocated space is low ({unalloc / 1024**3:.2f} GiB) and auto-balance failed",
+            severity="HIGH",
+            category="kernel",
+            detail=err,
+            fingerprint="guard:btrfs-balance-failed",
+            recommended_fix=f"Run `sudo btrfs balance start -dusage={BTRFS_BALANCE_DUSAGE},limit={BTRFS_BALANCE_LIMIT} {mount}` and check sudoers.",
+            opened_by="guard",
+            local_path=issues_path,
+        ).get("id")
+        return out
+    auto_resolve_cleared_fingerprints(set(), ("guard:btrfs-balance-failed",), issues_path)
+    out["action"] = "balanced"
+    out["unallocated_before_bytes"] = unalloc
+    if runner is None:
+        with contextlib.suppress(OSError):
+            out["unallocated_after_bytes"] = detect_engine(mount).fs_health(mount).unallocated_bytes
+    return out
 
 
 def guard_file_watcher(policy: Policy, store: LeaseStore, apply: bool, issues_path: str | None = None) -> dict[str, Any]:
@@ -3039,6 +3133,9 @@ def run_guard(
                     out["cleared_tmp"] = _clear_tmp(policy, store, URGENT_TMP_S if is_urgent(policy, free, floor_b) else 3600.0)
                 if policy.share and _due(store, SHARE_STAMP, 3600.0):  # packages keep coming in meanwhile
                     out["share"] = _share_copies(policy, store, apply, state_dir, issues_path, long=True)
+                btrfs_out = guard_btrfs_unallocated(health, store, apply, mount=health.mount or "/", issues_path=issues_path)
+                if btrfs_out is not None:
+                    out["btrfs_balance"] = btrfs_out
                 out.update(
                     action="cooldown",
                     cooldown_skipped=True,
@@ -3111,6 +3208,9 @@ def run_guard(
     tmp_out = _guard_tmpfs(policy, store, apply, tmp_cooldown_min)
     if tmp_out is not None:
         out["tmp"] = tmp_out
+    btrfs_out = guard_btrfs_unallocated(health, store, apply, mount=health.mount or "/", issues_path=issues_path)
+    if btrfs_out is not None:
+        out["btrfs_balance"] = btrfs_out
     if free >= floor_b:
         out["action"] = "none"
         if apply:

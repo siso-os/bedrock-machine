@@ -248,6 +248,72 @@ class GuardTelemetryTests(unittest.TestCase):
                 self.assertNotIn("kernel:macos-swap-pressure", fps)
                 self.assertNotIn("kernel:external-spotlight:STORAGE-VAULT", fps)
 
+    def test_btrfs_unallocated_guard_reclaims_safely_with_cooldown_and_fail_loud(self):
+        import subprocess
+        from disk_os.autopilot import BTRFS_BALANCE_STAMP, guard_btrfs_unallocated, run_guard
+
+        store = LeaseStore(str(self.state / "state.sqlite"), str(self.state / "ledgers"))
+        issues_path = str(self.state / "issues.json")
+        gib = 1024**3
+        mk_health = lambda engine, unalloc_g, free_g: type(
+            "H", (), {"engine": engine, "mount": "/", "unallocated_bytes": int(unalloc_g * gib), "df_free_bytes": int(free_g * gib)}
+        )()
+
+        # Non-btrfs is a no-op.
+        self.assertIsNone(guard_btrfs_unallocated(mk_health("apfs", 1, 30), store, apply=True, issues_path=issues_path))
+        # Healthy btrfs (>= 5 GiB unallocated) does nothing.
+        res = guard_btrfs_unallocated(mk_health("btrfs", 6.0, 30), store, apply=True, issues_path=issues_path)
+        self.assertEqual(res["action"], "none")
+        # Low unallocated (< 5 GiB) with low df_free (< 10 GiB) refuses safely.
+        res = guard_btrfs_unallocated(mk_health("btrfs", 3.0, 8.0), store, apply=True, issues_path=issues_path)
+        self.assertEqual(res["action"], "skipped-low-free")
+        # Dry run previews without running commands or writing a cooldown stamp.
+        calls = []
+        res = guard_btrfs_unallocated(
+            mk_health("btrfs", 4.0, 28.0), store, apply=False, issues_path=issues_path,
+            runner=lambda *a, **kw: calls.append(a),
+        )
+        self.assertEqual((res["action"], calls), ("would-balance", []))
+        self.assertFalse((self.state / BTRFS_BALANCE_STAMP).exists())
+
+        # Apply runs bounded balance and sets cooldown.
+        def ok_runner(cmd, **_kwargs):
+            calls.append(cmd)
+            return type("R", (), {"returncode": 0, "stdout": "Done", "stderr": ""})()
+
+        res = guard_btrfs_unallocated(mk_health("btrfs", 4.2, 28.0), store, apply=True, issues_path=issues_path, runner=ok_runner)
+        self.assertEqual(res["action"], "balanced")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("-dusage=10,limit=4", calls[0])
+        # Second immediate run respects cooldown without calling btrfs again.
+        res2 = guard_btrfs_unallocated(mk_health("btrfs", 4.2, 28.0), store, apply=True, issues_path=issues_path, runner=ok_runner)
+        self.assertEqual((res2["action"], len(calls)), ("cooldown", 1))
+
+        # Failure opens a deduped issue; timeout cancels the balance.
+        (self.state / BTRFS_BALANCE_STAMP).unlink()
+        cancel_calls = []
+
+        def timeout_runner(cmd, **_kwargs):
+            if "start" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 120)
+            cancel_calls.append(cmd)
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        res3 = guard_btrfs_unallocated(mk_health("btrfs", 3.5, 28.0), store, apply=True, issues_path=issues_path, runner=timeout_runner)
+        self.assertEqual(res3["action"], "failed")
+        self.assertTrue(res3.get("issue"))
+        self.assertEqual(len(cancel_calls), 1)
+        self.assertIn("cancel", cancel_calls[0])
+
+        # Wired into run_guard even when df_free >= floor (the Btrfs ENOSPC blindspot).
+        (self.state / BTRFS_BALANCE_STAMP).unlink()
+        fake_health = mk_health("btrfs", 4.0, 50.0)
+        fake_engine = type("E", (), {"fs_health": staticmethod(lambda _p: fake_health)})()
+        with patch("disk_os.autopilot.detect_engine", return_value=fake_engine):
+            guard_out = run_guard(Policy(policy_source="test"), store, floor_gib=30.0, apply=False, issues_path=issues_path)
+        self.assertEqual(guard_out["action"], "none")
+        self.assertEqual(guard_out["btrfs_balance"]["action"], "would-balance")
+
 
 if __name__ == "__main__":
     unittest.main()
