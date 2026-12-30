@@ -456,75 +456,76 @@ class GuardTests(unittest.TestCase):
     def test_below_floor_escalates_once_then_cools_down(self) -> None:
         fake = {"summary": {"df_free_after_bytes": 1, "total_reclaimed_bytes": 0}}
         with mock.patch("disk_os.autopilot.run_autopilot", return_value=fake) as ap:
-            r = run_guard(self.policy, self.store, floor_gib=10, apply=True, free_bytes=1024**3,
+            r = run_guard(self.policy, self.store, floor_gib=10, apply=True, free_bytes=6 * 1024**3,
                           issues_path=self.issues, runs_path=self.runs)
             self.assertEqual(r["action"], "escalated-autopilot")
             kwargs = ap.call_args.kwargs
             self.assertTrue(kwargs["escalated"])
             self.assertLessEqual(kwargs["cache_age_hours"], 6.0)
             self.assertIn("issue", r)  # still below the floor after the cycle
-            r2 = run_guard(self.policy, self.store, floor_gib=10, apply=True, free_bytes=1024**3,
+            r2 = run_guard(self.policy, self.store, floor_gib=10, apply=True, free_bytes=6 * 1024**3,
                            issues_path=self.issues, runs_path=self.runs)
             self.assertEqual(r2["action"], "cooldown")
             self.assertTrue(r2["cooldown_skipped"])
             self.assertEqual(ap.call_count, 1)
 
-    def test_no_progress_cooldown_skips_heavy_work_keeps_tmpfs_and_breaks_on_drop_or_expiry(self) -> None:
-        gib = 1024**3
-        mib = 1024**2
-        low_free = 31 * gib
-        no_prog = {"summary": {"df_free_after_bytes": low_free, "net_free_bytes": 4 * mib, "total_reclaimed_bytes": 4 * mib}}
-        with mock.patch("disk_os.autopilot.run_autopilot", return_value=no_prog) as ap, \
-             mock.patch("disk_os.autopilot._guard_tmpfs", return_value={"action": "none"}) as tmpfs_chk, \
-             mock.patch("disk_os.autopilot.usage.watch", return_value={}) as watch:
-            r1 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=low_free,
-                           issues_path=self.issues, runs_path=self.runs)
-            self.assertEqual(r1["action"], "escalated-autopilot")
-            self.assertEqual(ap.call_count, 1)
-            self.assertEqual(watch.call_count, 1)
-            self.assertEqual(tmpfs_chk.call_count, 1)
+    def _guard_at(self, clock: mock.Mock, hours: float, free_gib: float, start: float) -> dict:
+        clock.time.return_value = start + hours * 3600
+        return run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=int(free_gib * 1024**3),
+                         issues_path=self.issues, runs_path=self.runs)
 
-            # Still below floor, only 1 GiB further drop (< 2 GiB): skips heavy work, keeps fast tmpfs check.
-            r2 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=30 * gib,
-                           issues_path=self.issues, runs_path=self.runs)
-            self.assertEqual(r2["action"], "cooldown")
-            self.assertTrue(r2["cooldown_skipped"])
-            self.assertEqual(r2["cooldown_reason"], "no-progress")
-            self.assertEqual(r2["tmp"], {"action": "none"})
-            self.assertEqual(ap.call_count, 1)
-            self.assertEqual(watch.call_count, 1)
-            self.assertEqual(tmpfs_chk.call_count, 2)
+    def test_a_full_run_that_freed_next_to_nothing_is_followed_by_three_hours_of_cheap_ones(self) -> None:
+        # What 30 Dec 2026 looked like: the cycle added up 29 MiB, and the disk had 6 MiB less free space than before.
+        res = {"summary": {"df_free_after_bytes": 25 * 1024**3, "net_free_bytes": -6 * 1024**2, "total_reclaimed_bytes": 29 * 1024**2}}
+        start = time.time()
+        with mock.patch("disk_os.autopilot.run_autopilot", return_value=res) as full, \
+             mock.patch("disk_os.autopilot._guard_tmpfs", return_value=None) as tmpfs, \
+             mock.patch("disk_os.autopilot._clear_tmp", return_value={"reaped_count": 0}) as tmp, \
+             mock.patch("disk_os.autopilot.usage.watch", return_value={}) as watch, \
+             mock.patch("disk_os.autopilot.time", wraps=time) as clock:
+            self.assertEqual(self._guard_at(clock, 0, 25, start)["action"], "escalated-autopilot")
+            for n, hours in enumerate((0.5, 1, 1.5, 2, 2.5), start=1):
+                out = self._guard_at(clock, hours, 25 - n, start)  # it goes on filling, slowly
+                self.assertEqual((out["action"], out["cooldown_reason"], out["below_floor"]), ("cooldown", "no-progress", True))
+                self.assertTrue(out["cooldown_skipped"])  # the command then skips the survey of the whole disk too
+                self.assertEqual((full.call_count, watch.call_count), (1, 1), f"a heavy part ran {hours} h later")
+                self.assertEqual((tmpfs.call_count, tmp.call_count), (1 + n, n), "the temporary folders are still swept")
+            self.assertEqual(self._guard_at(clock, 3.01, 20, start)["action"], "escalated-autopilot")
+            self.assertEqual(full.call_count, 2)
 
-            # Free disk drops by >= 2 GiB from 31 GiB -> 29 GiB: overrides cooldown and runs again.
-            r3 = run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=29 * gib,
-                           issues_path=self.issues, runs_path=self.runs)
-            self.assertEqual(r3["action"], "escalated-autopilot")
-            self.assertEqual(ap.call_count, 2)
+    def test_under_ten_gib_every_run_is_a_full_one(self) -> None:
+        res = {"summary": {"df_free_after_bytes": 9 * 1024**3, "net_free_bytes": 0, "total_reclaimed_bytes": 0}}
+        start = time.time()
+        with mock.patch("disk_os.autopilot.run_autopilot", return_value=res) as full, \
+             mock.patch("disk_os.autopilot.usage.watch", return_value={}), \
+             mock.patch("disk_os.autopilot.time", wraps=time) as clock:
+            self.assertEqual(self._guard_at(clock, 0, 12, start)["action"], "escalated-autopilot")
+            self.assertEqual(self._guard_at(clock, 0.5, 10.1, start)["action"], "cooldown")
+            for n, hours in enumerate((1, 1.5), start=2):
+                self.assertEqual(self._guard_at(clock, hours, 9.9, start)["action"], "escalated-autopilot")
+                self.assertEqual(full.call_count, n)
 
-            # Age both stamps past 60 min: cooldown expires and runs again even without a further drop.
-            state_dir = os.path.dirname(self.store.db_path)
-            np_path = os.path.join(state_dir, "guard-no-progress.json")
-            with open(np_path, encoding="utf-8") as fh:
-                rec = json.load(fh)
-            rec["ts"] -= 3601
-            with open(np_path, "w", encoding="utf-8") as fh:
-                json.dump(rec, fh)
-            esc_path = os.path.join(state_dir, "guard-last-escalation")
-            old = os.stat(esc_path).st_mtime - 3601
-            os.utime(esc_path, (old, old))
-            r4 = run_guard(self.policy, self.store, floor_gib=40, apply=True, cooldown_hours=1.0,
-                           free_bytes=29 * gib, issues_path=self.issues, runs_path=self.runs)
-            self.assertEqual(r4["action"], "escalated-autopilot")
-            self.assertEqual(ap.call_count, 3)
+    def test_a_run_that_freed_a_gib_or_has_copies_left_to_remove_is_not_followed_by_a_rest(self) -> None:
+        from disk_os.autopilot import _rest_unless_it_helped
 
-    def test_deferred_guard_run_does_not_arm_no_progress_cooldown(self) -> None:
-        gib = 1024**3
-        deferred = {"summary": {"df_free_after_bytes": 31 * gib, "net_free_bytes": 0,
+        note, gib = os.path.join(self.tmp, "guard-no-progress.json"), 1024**3
+        for freed, finished, rests in (
+            (gib, {}, False), (gib - 1, {}, True), (-gib, {"stopped": True, "removed": []}, True),
+            (0, {"stopped": True, "removed": [{"path": "/x"}]}, False),
+        ):
+            with self.subTest(freed=freed, finished=finished):
+                _rest_unless_it_helped(self.tmp, freed, 20 * gib, {"finished": finished})
+                self.assertEqual(os.path.exists(note), rests)
+
+    def test_a_deferred_cycle_rests_too(self) -> None:
+        # Dedupe waits while memory is short. That is when another heavy run hurts most.
+        deferred = {"summary": {"df_free_after_bytes": 31 * 1024**3, "net_free_bytes": 0,
                                 "total_reclaimed_bytes": 0, "dedupe_deferred_for": ["memory-low"]}}
-        with mock.patch("disk_os.autopilot.run_autopilot", return_value=deferred):
-            run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=31 * gib,
-                      issues_path=self.issues, runs_path=self.runs)
-        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.store.db_path), "guard-no-progress.json")))
+        with mock.patch("disk_os.autopilot.run_autopilot", return_value=deferred) as full:
+            for _ in range(2):
+                run_guard(self.policy, self.store, floor_gib=40, apply=True, free_bytes=31 * 1024**3,
+                          issues_path=self.issues, runs_path=self.runs)
+        self.assertEqual(full.call_count, 1)
 
     def test_guard_service_hardening_and_calm_timers(self) -> None:
         from disk_os.fleet import GUARD_LIMIT_S, _render_systemd_units
@@ -534,7 +535,10 @@ class GuardTests(unittest.TestCase):
         self.assertIn(f"TimeoutStartSec={GUARD_LIMIT_S}", svc)
         self.assertNotIn("MemoryHigh", svc)
         self.assertIn("MemoryMax=512M", svc)
-        self.assertIn("OnCalendar=*:0/30", units["siso-disk-guard.timer"])
+        timer = units["siso-disk-guard.timer"]
+        self.assertIn("OnUnitInactiveSec=30min", timer)  # counts from the end of a run, so two never touch
+        self.assertIn("OnActiveSec=30min", timer)  # the first run after a start: a service that never ran has no end
+        self.assertNotIn("OnCalendar", timer)
         self.assertIn("OnUnitActiveSec=30min", units["siso-disk-fingerprint.timer"])
 
 

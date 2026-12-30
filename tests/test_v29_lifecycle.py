@@ -685,7 +685,7 @@ class OpsTests(V29Base):
         data, _ = _cmd_doctor(pol, db)
         self.assertNotIn("units-stale", [f["code"] for f in data["findings"]])
         timer = os.path.join(self.home, ".config", "systemd", "user", "siso-disk-guard.timer")
-        write(timer, read(timer).replace("*:0/30", "hourly"))
+        write(timer, read(timer).replace("30min", "1h"))
         data, _ = _cmd_doctor(pol, db)
         stale = [f for f in data["findings"] if f["code"] == "units-stale"]
         self.assertEqual(len(stale), 1)
@@ -717,7 +717,7 @@ class OpsTests(V29Base):
         with mock.patch("disk_os.autopilot.tmpfs_roots_health", return_value=hot), \
              mock.patch("disk_os.tmpwatch.root_kind", return_value="tmpfs"), \
              mock.patch("disk_os.autopilot.run_autopilot", side_effect=AssertionError("floor cooldown ignored")):
-            third = run_guard(pol, self.store, apply=True, free_bytes=1)
+            third = run_guard(pol, self.store, apply=True, free_bytes=12 << 30)
         self.assertEqual(third["action"], "cooldown")
         self.assertEqual(third["tmp"]["action"], "tmp-pressure-sweep")
         self.assertFalse(os.path.exists(e2))
@@ -751,7 +751,7 @@ class OpsTests(V29Base):
             age(folder, hours)
             return folder
 
-        def guard(free: int = 1, **more: str) -> dict:
+        def guard(free: int = 12 << 30, **more: str) -> dict:
             with mock.patch("disk_os.tmpwatch.root_kind", return_value="persistent"), \
                  mock.patch("disk_os.autopilot.run_autopilot", side_effect=AssertionError("the big clean-up has its pause")):
                 return run_guard(pol, self.store, apply=True, free_bytes=free, **more)
@@ -785,7 +785,7 @@ class OpsTests(V29Base):
         res = fleet.install_agent("linux-workstation", home_dir=self.home, enable_schedulers=False)
         unit_dir = os.path.join(self.home, ".config", "systemd", "user")
         timer = os.path.join(unit_dir, "siso-disk-guard.timer")
-        self.assertIn("OnCalendar=*:0/30", read(timer))
+        self.assertIn("OnUnitInactiveSec=30min", read(timer))
         self.assertIn("siso-disk-guard.timer", res["units_changed"])
         fp_timer = os.path.join(unit_dir, "siso-disk-fingerprint.timer")
         self.assertIn("OnUnitActiveSec=30min", read(fp_timer))
@@ -819,7 +819,7 @@ class OpsTests(V29Base):
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())["data"]
         self.assertEqual(data["units_changed"], ["siso-disk-guard.timer"])
-        self.assertIn("OnCalendar=*:0/30", read(timer))
+        self.assertIn("OnUnitInactiveSec=30min", read(timer))
         self.assertEqual(load(pol_path), {"sentinel": True})
         self.assertEqual(fleet.install_agent("linux-workstation", home_dir=self.home, refresh_units=True,
                                              dry_run=True)["units_stale"], [])

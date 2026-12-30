@@ -169,11 +169,11 @@ class Guard(Case):
         self.survey(0, vm=36)
         out, run = self.guard(apply=False)
         self.assertEqual((out["action"], self.issue_rows()), ("nothing-to-free", []))
-        for _ in range(2):
-            out, run = self.guard()
+        out, run = self.guard()
         run.assert_not_called()
         [row] = self.issue_rows()
-        self.assertEqual((row["id"], row["seen_count"], row["opened_by"]), (out["issue"], 2, "autopilot"))
+        self.assertEqual((row["id"], row["seen_count"], row["opened_by"]), (out["issue"], 1, "autopilot"))
+        self.assertEqual(self.guard()[0]["action"], "cooldown", "looking again at once would find the same")
         self.assertIn("36.0 GiB ~/vm (The VM's keeper)", row["detail"])
         self.assertIn("+6.0 GiB ~/vm", row["detail"])
 

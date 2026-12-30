@@ -186,7 +186,8 @@ class FirstAid(Room):
         with packed, swept, mock.patch.object(autopilot, "run_autopilot", return_value={"summary": {"df_free_after_bytes": 0}}), \
                 mock.patch.object(autopilot, "reap_orphaned_headless_browsers", return_value={"detected_count": 0}):
             for free in (26, 24, 24):
-                if free == 24 and len(order) == 1:  # finished copies are due again
+                if free == 24 and len(order) == 1:  # the rest after a run that freed nothing is over, and finished copies are due again
+                    os.unlink(os.path.join(os.path.dirname(self.store.db_path), autopilot.NO_PROGRESS_STAMP))
                     os.unlink(os.path.join(os.path.dirname(self.store.db_path), autopilot.FINISHED_STAMP))
                 run_guard(policy, self.store, floor_gib=30, apply=True, free_bytes=free * gib, issues_path=os.path.join(self.tmp, "i.jsonl"),
                           runs_path=os.path.join(self.tmp, "r.jsonl"))

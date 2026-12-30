@@ -764,12 +764,12 @@ ExecStart=-{bin_path} fleet --notify-below 15
 ExecStart={bin_path} guard --apply --floor {GUARD_FLOOR_GIB.get(profile, 25.0):g}
 """,
         "siso-disk-guard.timer": """[Unit]
-Description=Run the SISO Disk OS floor and tmpfs guard every 30 minutes
+Description=Run the SISO Disk OS floor and tmpfs guard 30 minutes after its last run ended
 
 [Timer]
-OnCalendar=*:0/30
+OnActiveSec=30min
+OnUnitInactiveSec=30min
 RandomizedDelaySec=60
-Persistent=true
 
 [Install]
 WantedBy=timers.target
