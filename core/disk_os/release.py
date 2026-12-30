@@ -20,7 +20,7 @@ _MODULES = """
 __init__ apfs archive atlas autonomic autopilot btrfs capacity catalog cgroup_swap_guard cgroup_walls claims cli clones compress core_reset cow_invariants
 dedupe disk_mcp doctor_fix dup_repos ephemeral expiry_inventory fingerprint finished fleet fleet_plane fs_ops gate holders
 house hud kernels leases move_guard mutator native_fast optimize_audit packs patch_and_edge policy production_box
-pressure probe propose reapers redact release restore_drill router saves scanner scratch seeds share sight spaces sre_guards sre_live_collect telemetry
+pressure probe propose reapers redact release restore_drill router rust_tools saves scanner scratch seeds share sight spaces sre_guards sre_live_collect telemetry
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
@@ -28,9 +28,14 @@ _PG_PLAN = "__init__ cli out_of_band_alert planner".split()
 _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
 _LOCAL_ADMISSION = "__init__ __main__ adapters cli contracts interlock observer profile verifier".split()
+_CRATES = {
+    "log-scrub": ("src/lib.rs", "src/main.rs", "src/scrub.rs", "src/supervise.rs"),
+    "uptime-agent": tuple(f"src/{name}.rs" for name in "cgroup config daemon json lib main packet probe state".split()),
+}
 PUBLIC_FILES = (
-    "bin/born", "bin/siso-alert-doctor", "bin/siso-autonomic", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-machine-doctor",
-    "bin/siso-patch-edge", "bin/siso-release-receive", "bin/siso-vault-serve",
+    "bin/born", "bin/siso-alert-doctor", "bin/siso-autonomic", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-log-scrub",
+    "bin/siso-machine-doctor",
+    "bin/siso-patch-edge", "bin/siso-release-receive", "bin/siso-uptime-agent", "bin/siso-vault-serve",
     "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
@@ -39,6 +44,7 @@ PUBLIC_FILES = (
     *(f"core/disk_os/erp_switch/{name}.py" for name in _ERP_SWITCH),
     *(f"core/disk_os/local_admission/{name}.py" for name in _LOCAL_ADMISSION),
     "core/native/siso_disk_native.c", "core/native/siso_fs_helper.c",
+    *(f"core/native/{crate}/{name}" for crate, names in _CRATES.items() for name in ("Cargo.lock", "Cargo.toml", *names)),
 )
 
 

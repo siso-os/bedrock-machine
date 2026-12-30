@@ -1,0 +1,17 @@
+[Unit]
+Description=Bedrock Machine uptime agent (reads only; incident packets go to the journal, scrubbed)
+ConditionPathExists=%h/.config/siso-machine/uptime.json
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/siso-log-scrub supervise -- %h/.local/bin/siso-uptime-agent watch --config %h/.config/siso-machine/uptime.json --interval-ms 15000
+# The supervisor stops the agent itself and scrubs its last lines first. Signalling every process at once would cut that off.
+KillMode=process
+Restart=on-failure
+RestartSec=30
+# Both helpers need a few MiB. The rest is room for their one-time build.
+MemoryMax=768M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -73,11 +73,11 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **1151** tests across **89** files (**1103** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
-| Native helpers & Rust workspace crates | **1** Rust crate ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), **51** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![deny(unsafe_code)]` | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
+| Automated Python test suite (Linux + macOS CI parity) | **1161** tests across **90** files (**1113** shared · **23** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Native helpers & Rust workspace crates | **2** Rust crates ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), [`siso-uptime-agent`](core/native/uptime-agent/Cargo.toml), **91** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![forbid(unsafe_code)]` | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
-| Shipped surface & kernel boundary fence | **16** `bin/` commands + **4** core module CLIs (**20** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
-| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **3** pinned upstream sources | Zero-drift Bedrock **v3.44.0** (`53058cb91eb7`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
+| Shipped surface & kernel boundary fence | **18** `bin/` commands + **4** core module CLIs (**22** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.44.0** (`53058cb91eb7`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
 | Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`20.04 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 <!-- frontdoor-counts:end -->
@@ -93,7 +93,7 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 | **Disk cleanup under pressure** | Blind `rm -rf` cron jobs with no undo and no check for open DBs or dirty repos | Fail-closed L0–L4 policy (`--apply` required), open-file/lease/dirty-worktree guards, and 24h atomic quarantine with measured millisecond `undo` | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 | **Mid-deploy crash or bad rollback** | Inbound SSH push scripts that migrate in place, risk overwriting post-flip writes, or replay old releases | Pull-only Ed25519-signed receiver (key rotation/revocation, monotonic sequence burn), migrate-a-copy + atomic flip, and `OUTBOUND_PAUSED.json` halt on ambiguity | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) · [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | **Untested PostgreSQL backups & switches** | Nightly `pg_dump` files never restored until an incident, with no writer fence during cutover | Real `pg_restore` and physical WAL replay proofs on disposable clusters, plus code-only switch supervision with a fenced writer epoch | [`docs/POSTGRESQL.md`](docs/POSTGRESQL.md) · [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
-| **Unbounded log redaction pipes** | Regex wrappers that buffer multi-GB single lines until OOM or mangle non-UTF-8 bytes | Optional zero-dep Rust [`siso-log-scrub`](core/native/log-scrub/Cargo.toml) (`#![deny(unsafe_code)]`) capped at 64 KiB/line with byte-for-byte non-secret passthrough | [`core/native/log-scrub/Cargo.toml`](core/native/log-scrub/Cargo.toml) |
+| **Unbounded log redaction pipes** | Regex wrappers that buffer multi-GB single lines until OOM or mangle non-UTF-8 bytes | Zero-dep Rust [`siso-log-scrub`](core/native/log-scrub/Cargo.toml) (`#![forbid(unsafe_code)]`) capped at 64 KiB/line with byte-for-byte non-secret passthrough; `supervise` also restarts the service a bounded number of times | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
 | **Silent doc, pin, or boundary drift** | Hand-edited README numbers, dead links, and unpinned CI actions that rot silently | Deterministic [`emit-site-facts.py`](bin/emit-site-facts.py), [`frontdoor-counts.mjs`](.github/frontdoor-counts.mjs), [`check-pin-drift.mjs`](.github/check-pin-drift.mjs), and [`test_boundary.py`](tests/test_boundary.py) failing non-zero on drift | [`wiring-gate.config.json`](wiring-gate.config.json) · [`ECOSYSTEM.json`](ECOSYSTEM.json) |
 
 ---
@@ -105,10 +105,10 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 <!-- frontdoor-counts:start:architecture -->
 | Folder | Role | Allowed Dependencies |
 |---|---|---|
-| [`core/`](core/disk_os) | **107** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **1** Rust crate (`core/native`) | None (Python stdlib / Rust `std` only) |
+| [`core/`](core/disk_os) | **108** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **2** Rust crates (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | **8** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
-| [`bin/`](bin) | **16** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **1151** Python tests across **89** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`bin/`](bin) | **18** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
+| [`tests/`](tests) | **1161** Python tests across **90** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
 | [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 <!-- frontdoor-counts:end:architecture -->
@@ -123,6 +123,8 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | `bin/siso-client-enroll` | Signed A/B release supervisor for stateless host tools; burns sequence numbers monotonically across auto-rollback, `PENDING` recovery, and manual rollback |
 | `bin/siso-client-health` | Emits strictly 5 whole numbers (`disk_free_mib`, `disk_total_mib`, `cpu_percent`, `services_healthy`, `services_failed`) — zero hostnames, paths, or logs |
 | `bin/siso-machine-doctor` | Post-migration host-readiness verifier (`siso.machine-doctor/1`): OS/Python/SQLite/disk headroom, broken symlinks, stale override kill-switches, optional systemd & SQLite rollback drill |
+| `bin/siso-log-scrub` | Removes secrets from a log stream, or runs a service behind that scrubber with a bounded number of restarts (`supervise`) |
+| `bin/siso-uptime-agent` | Read-only watchdog: kernel pressure, out-of-memory kills, local HTTP and socket probes; prints scrubbed `siso-machine/incident-packet@1` lines ([guide](docs/UPTIME-AGENT.md)) |
 | `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
 | `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
 
@@ -148,20 +150,22 @@ checks the merged service settings and the manager's `cgroup.controllers`. Inspe
 
 ### Bounded Streaming Log Secret Scrubber (`core/native/log-scrub/`)
 
-[`siso-log-scrub`](core/native/log-scrub/Cargo.toml) is an optional, zero-dependency, MIT-licensed Rust (`std`-only, `#![deny(unsafe_code)]`) stdin-to-stdout log secret scrubber designed for pipelines that cannot trust upstream log lines:
+[`siso-log-scrub`](core/native/log-scrub/Cargo.toml) is a zero-dependency, MIT-licensed Rust (`std`-only, `#![forbid(unsafe_code)]`) log secret scrubber designed for pipelines that cannot trust upstream log lines:
 
 - **Hard 64 KiB per-line memory bound (`MAX_LINE = 65_536`):** drains oversized lines cleanly through the next `\n` without allocating and emits `[oversized log line omitted]`, preventing multi-GB line-flood OOMs.
 - **Three ordered redaction passes:** URL embedded credentials (`scheme://user:pass@host`) and sensitive query/fragment tokens (`?token=`, `?key=`, `?secret=`, cloud signatures), `Authorization` / `Proxy-Authorization` headers (`Bearer`, `Basic`, and related schemes), and structured secret key/value fields (JSON, logfmt, headers, `password`, `secret`, `token`, `api_key`, `stream_key`, `private_key`, etc.) replaced with `<redacted>`.
 - **Byte-for-byte preservation:** non-secret lines, CRLF/LF line endings, and arbitrary non-UTF-8 bytes pass through untouched without panicking.
 
-Build, verify offline, and pipe logs through it:
+Pipe logs through it, or let it run the service. The first use builds it with `cargo` (Rust 1.89 or newer). Without a build it exits 69 and passes nothing through:
 
 ```bash
-cargo test --manifest-path core/native/log-scrub/Cargo.toml --offline --locked
-cargo clippy --manifest-path core/native/log-scrub/Cargo.toml --offline --locked --all-targets
-cargo build --release --manifest-path core/native/log-scrub/Cargo.toml --offline --locked
-some-service 2>&1 | core/native/log-scrub/target/release/siso-log-scrub
+some-service 2>&1 | bin/siso-log-scrub
+bin/siso-log-scrub supervise --max-restarts 3 --window-ms 60000 -- some-service --port 8080
 ```
+
+`supervise` scrubs stdout and stderr separately and ends with the service's own exit code. If the supervisor stops for any reason, even `SIGKILL`,
+the service gets `SIGTERM`, its last lines are still scrubbed, and it is killed after `--grace-ms`. The supervisor itself ends at once,
+so use `KillMode=process` under systemd, as [siso-uptime-agent.service](ops/systemd/siso-uptime-agent.service) does.
 
 ---
 
@@ -197,7 +201,7 @@ node .github/frontdoor-counts.mjs --check   # verify README live counts & relati
 gitleaks git --redact --no-banner .         # secret scan
 ```
 
-Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler, Node.js for the front-door and pin gates, and PostgreSQL 16 or newer. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+Needs Git 2.54+ for the checkout hook tests, [`gitleaks`](https://github.com/gitleaks/gitleaks), a C compiler, `cargo` (Rust 1.89 or newer), Node.js for the front-door and pin gates, and PostgreSQL 16 or newer. On Linux also `restic` and a Btrfs `TMPDIR` mounted with `user_subvol_rm_allowed` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
 

@@ -15,7 +15,7 @@ This machine kernel guards disk and memory, reports health, installs signed rele
 
 ## Before pushing
 
-Use Python 3.12+, a C compiler, Git 2.54+ for checkout hooks and PostgreSQL 16+ tools on PATH. On Linux, see the README for the Btrfs and restic setup. A skip fails the suite. Use `tests/only_on.py` for OS-specific cases.
+Use Python 3.12+, a C compiler, Rust 1.89+, Git 2.54+ for checkout hooks and PostgreSQL 16+ tools on PATH. On Linux, see the README for the Btrfs and restic setup. A skip fails the suite. Use `tests/only_on.py` for OS-specific cases.
 
 ```sh
 python3 -B tests/run.py boundary

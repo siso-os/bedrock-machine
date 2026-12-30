@@ -367,7 +367,7 @@ def _rust_crates(root: Path) -> list[dict[str, Any]]:
                 "version": str(pkg.get("version", "0.0.0")),
                 "manifest": manifest.relative_to(root).as_posix(),
                 "tests": test_count,
-                "deny_unsafe": lints.get("unsafe_code") == "deny",
+                "deny_unsafe": lints.get("unsafe_code") in ("deny", "forbid"),
             }
         )
     return crates
@@ -542,6 +542,7 @@ def _checks(root: Path) -> list[dict]:
     for key, command in (("boundary", "python3 tests/run.py boundary"),
                          ("inspection", f"python3 -B {EMITTER} --check-tree"),
                          ("log-scrub", "cargo test --manifest-path core/native/log-scrub/Cargo.toml --offline --locked"),
+                         ("uptime-agent", "cargo test --manifest-path core/native/uptime-agent/Cargo.toml --offline --locked"),
                          ("tests", "python3 tests/run.py")):
         line = next((n for n, text in enumerate(lines, 1) if text.strip() == "run: " + command), None)
         if line is None:

@@ -82,8 +82,7 @@ class FrontdoorCountsLiveTests(unittest.TestCase):
         self.assertEqual(live["commands"]["bin"], site_facts["counts"]["commands"])
         self.assertEqual(live["commands"]["totalCapabilities"], ecosystem["inspection"]["counts"]["capabilities"])
 
-        self.assertEqual(live["rust"]["count"], 1)
-        self.assertEqual(live["rust"]["crates"][0]["name"], "siso-log-scrub")
+        self.assertEqual([crate["name"] for crate in live["rust"]["crates"]], ["siso-log-scrub", "siso-uptime-agent"])
         self.assertGreater(live["rust"]["tests"], 0)
 
         self.assertEqual(live["bedrockPin"]["commit"], wiring["pins"]["latest"])
