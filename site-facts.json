@@ -14,17 +14,17 @@
     "repository": "https://github.com/siso-os/bedrock-machine"
   },
   "counts": {
-    "tests": 1151,
-    "testFiles": 89,
+    "tests": 1184,
+    "testFiles": 91,
     "plantedReceiverBugs": 11,
     "plantedEnrollBugs": 3,
     "plantedPostgresBugs": 14,
     "plantedBugs": 28,
-    "commands": 16,
+    "commands": 18,
     "mcpServers": 1,
-    "systemdUnits": 2,
-    "rustCrates": 1,
-    "rustTests": 51,
+    "systemdUnits": 3,
+    "rustCrates": 2,
+    "rustTests": 91,
     "runtimeDependencies": 0,
     "agentImportsInKernel": 0,
     "layerViolations": 0
@@ -42,9 +42,9 @@
       "ubuntu-latest",
       "macos-15-intel"
     ],
-    "total_tests": 1151,
-    "shared_tests": 1103,
-    "linux_only_tests": 23,
+    "total_tests": 1184,
+    "shared_tests": 1134,
+    "linux_only_tests": 25,
     "macos_only_tests": 25
   },
   "native": {
@@ -55,9 +55,16 @@
     "rust_crates": [
       {
         "name": "siso-log-scrub",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "manifest": "core/native/log-scrub/Cargo.toml",
-        "tests": 51,
+        "tests": 64,
+        "deny_unsafe": true
+      },
+      {
+        "name": "siso-uptime-agent",
+        "version": "0.1.0",
+        "manifest": "core/native/uptime-agent/Cargo.toml",
+        "tests": 27,
         "deny_unsafe": true
       }
     ]
@@ -92,18 +99,18 @@
     "platform": "linux/aarch64",
     "python": "3.14",
     "measurements_ms": {
-      "quarantine_undo_ms": 20.04,
-      "client_health_collect_ms": 97.0,
-      "release_receive_status_ms": 91.9,
-      "disk_doctor_sandbox_ms": 1767.1
+      "quarantine_undo_ms": 9.68,
+      "client_health_collect_ms": 115.0,
+      "release_receive_status_ms": 98.5,
+      "disk_doctor_sandbox_ms": 1574.1
     }
   },
   "packages": [
     {
       "name": "disk-os",
       "path": "core/disk_os",
-      "files": 70,
-      "lines": 48319
+      "files": 71,
+      "lines": 48866
     },
     {
       "name": "release-receiver",
@@ -127,7 +134,7 @@
       "name": "native",
       "path": "core/native",
       "files": 2,
-      "lines": 8918
+      "lines": 8977
     },
     {
       "name": "host-ops",

@@ -300,7 +300,12 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
                 continue
             dbs.append(info)
             total_db = info["main_bytes"] + info["wal_bytes"]
-            if total_db >= 2 * GIB:
+            limit_bytes = policy.sqlite_limit_bytes(watch)
+            if (
+                total_db >= limit_bytes
+                or info["freelist_bytes"] >= 256 * 1024**2
+                or info["wal_bytes"] >= 512 * 1024**2
+            ):
                 score -= 5
                 findings.append(
                     {
@@ -309,7 +314,9 @@ def _cmd_doctor(policy: Policy, db_path: str) -> tuple[dict[str, Any], list[str]
                         "penalty": -5,
                         "detail": (
                             f"{watch} is {format_bytes(total_db)} "
-                            f"(freelist {format_bytes(info['freelist_bytes'])})"
+                            f"(limit {format_bytes(limit_bytes)}, "
+                            f"WAL {format_bytes(info['wal_bytes'])}, "
+                            f"freelist {format_bytes(info['freelist_bytes'])})"
                         ),
                     }
                 )
