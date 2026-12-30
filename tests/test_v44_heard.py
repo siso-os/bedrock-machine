@@ -90,7 +90,7 @@ class Guard(Heard):
 
     def test_a_nearly_full_disk_does_not_wait_three_hours(self) -> None:
         big = {"summary": {"df_free_after_bytes": 40 * GIB}}
-        for free, ago_h, want in ((4, 1.1, "escalated-autopilot"), (4, 0.5, "cooldown"), (27, 1.1, "cooldown"), (27, 3.1, "escalated-autopilot")):
+        for free, ago_h, want in ((9, 0.1, "escalated-autopilot"), (12, 1.1, "escalated-autopilot"), (12, 0.5, "cooldown"), (27, 1.1, "cooldown"), (27, 3.1, "escalated-autopilot")):
             self.stamp(GUARD_STAMP, ago_h * 3600)
             with mock.patch.object(autopilot, "run_autopilot", return_value=big), \
                  mock.patch.object(autopilot, "reap_orphaned_headless_browsers", return_value={"detected_count": 0}):
@@ -100,7 +100,7 @@ class Guard(Heard):
 
     def test_there_temporary_folders_go_every_half_hour(self) -> None:
         policy = replace(self.policy, tmp_roots=(self.top,))
-        for free, ago_min, swept in ((4, 35, True), (4, 20, False), (27, 35, False), (27, 65, True)):
+        for free, ago_min, swept in ((12, 35, True), (12, 20, False), (27, 35, False), (27, 65, True)):
             self.stamp(GUARD_STAMP, 0)
             self.stamp(TMP_SHORT_STAMP, ago_min * 60)
             with mock.patch.object(autopilot, "sweep_tmp", return_value=dict.fromkeys(

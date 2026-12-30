@@ -2568,9 +2568,9 @@ FIRST_AID_STAMP = "guard-last-first-aid"
 GUARD_STAMP = "guard-last-escalation"
 GUARD_RUNNING = "guard-running"  # there while a guard is at work, with how many before it were ended
 NO_PROGRESS_STAMP = "guard-no-progress.json"
-NO_PROGRESS_COOLDOWN_S = 3600.0  # 60 min backoff after a guard run that reclaimed < 16 MiB
-NO_PROGRESS_RECLAIMED_BYTES = 16 * 1024 * 1024  # 16 MiB
-NO_PROGRESS_FREE_DROP_BYTES = 2 * 1024**3  # re-run early if free space drops by >= 2 GiB
+NO_PROGRESS_COOLDOWN_S = 3 * 3600.0  # only cheap runs for so long after a full one that freed less than the next line says
+NO_PROGRESS_RECLAIMED_BYTES = 1024**3
+NEVER_REST_BYTES = 10 * 1024**3  # under this, or under half of a small machine's floor, every run is a full one
 TMP_GUARD_STAMP = "guard-last-tmp-sweep"
 TMP_SHORT_STAMP = "guard-last-tmp-clearing"
 FINISHED_STAMP = "guard-last-finished-copies"
@@ -2958,16 +2958,16 @@ def told_when_ended(store: LeaseStore, issues_path: str | None = None) -> Iterat
     auto_resolve_cleared_fingerprints(set(), ("guard:ended",), issues_path)
 
 
-def _reclaimed_from_summary(summary: dict[str, Any]) -> int | None:
-    """Best measured bytes reclaimed from an autopilot summary, or None if unavailable/deferred."""
-    if summary.get("dedupe_deferred_for"):
-        return None
-    vals = [
-        int(v)
-        for v in (summary.get("net_free_bytes"), summary.get("total_reclaimed_bytes"))
-        if not isinstance(v, bool) and isinstance(v, (int, float))
-    ]
-    return max(vals) if vals else None
+def _rest_unless_it_helped(state_dir: str, freed: int, free: int, out: dict[str, Any]) -> None:
+    """After a full run that freed next to nothing, the next ones are cheap for a while. On 30 Dec 2026 a machine under its
+    floor ran one after the other: 33 minutes each on a busy disk, for less free space than before.
+
+    `freed` is measured free space. What a clean-up adds up itself also counts bytes that another copy still holds."""
+    found = out.get("finished") or {}
+    if freed < NO_PROGRESS_RECLAIMED_BYTES and not (found.get("stopped") and found.get("removed")):  # else there is more to remove
+        _write_no_progress(state_dir, time.time(), free, freed)
+    else:
+        _clear_no_progress(state_dir)
 
 
 def run_guard(
@@ -2996,6 +2996,9 @@ def run_guard(
     Then, whatever the floor says, finished working copies go (INV-33), once an hour, or every six while there is room; below the floor, or below
     the policy's `aim_gib`, after a third of their quiet hours. Then unsaved work goes to GitHub (INV-40), once an hour.
 
+    Below the floor, a full run that freed less than a GiB is followed by three hours of cheap ones: free space, the alarm
+    and the temporary folders. Under 10 GiB there is no such rest.
+
     Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
     lowered age gates under its own 15-minute cooldown (INV-25).
     """
@@ -3006,20 +3009,22 @@ def run_guard(
     run_lock_path = os.path.join(state_dir, "run.lock")
     heavy_lock_path = os.path.join(state_dir, "heavy.lock")
     out: dict[str, Any] = {"free_bytes": free, "floor_bytes": floor_b, "below_floor": free < floor_b}
-    now = time.time()
-    no_progress_override = False
-    if apply and free < floor_b:
+    now, start_free = time.time(), free
+
+    def now_free() -> int:
+        return detect_engine("/").fs_health("/").df_free_bytes if free_bytes is None else free_bytes
+
+    never_rest = free < min(NEVER_REST_BYTES, floor_b // 2)
+    if apply and free < floor_b and not never_rest:
         prev_np = _read_no_progress(state_dir)
         if prev_np is not None and prev_np["reclaimed_bytes"] < NO_PROGRESS_RECLAIMED_BYTES:
             age_s = now - prev_np["ts"]
-            dropped = prev_np["free_bytes"] - free
-            if dropped >= NO_PROGRESS_FREE_DROP_BYTES:
-                no_progress_override = True
-                _clear_no_progress(state_dir)
-            elif 0 <= age_s < NO_PROGRESS_COOLDOWN_S:
+            if 0 <= age_s < NO_PROGRESS_COOLDOWN_S:
                 tmp_out = _guard_tmpfs(policy, store, apply, tmp_cooldown_min)
                 if tmp_out is not None:
                     out["tmp"] = tmp_out
+                if "sweep" not in (tmp_out or {}):
+                    out["cleared_tmp"] = _clear_tmp(policy, store, URGENT_TMP_S if is_urgent(policy, free, floor_b) else 3600.0)
                 out.update(
                     action="cooldown",
                     cooldown_skipped=True,
@@ -3110,11 +3115,13 @@ def run_guard(
     tmp_every = URGENT_TMP_S if urgent else 3600.0
     if urgent:
         pause = min(pause, URGENT_COOLDOWN_S)
-    if apply and not no_progress_override and time.time() - last < pause:
+    if apply and not never_rest and time.time() - last < pause:
         out["action"] = "cooldown"
         out["cooldown_left_s"] = int(pause - (time.time() - last))
         if "sweep" not in (tmp_out or {}):
             out["cleared_tmp"] = _clear_tmp(policy, store, tmp_every)
+        if any(part in out for part in ("first_aid", "finished", "saves", "share", "share_anywhere")):  # slow too: once 27 minutes for nothing
+            _rest_unless_it_helped(state_dir, now_free() - start_free, now_free(), out)
         return out
     held = holders_in_words(index_db_path, policy, store) if index_db_path else ""
     why = index_db_path and nothing_to_free(
@@ -3124,6 +3131,7 @@ def run_guard(
         out.update(action="nothing-to-free", why=why, holders=held)
         if apply:
             out["cleared_tmp"] = _clear_tmp(policy, store, tmp_every)
+            _rest_unless_it_helped(state_dir, now_free() - start_free, now_free(), out)
             out["issue"] = open_or_bump_issue(
                 title=f"Free space low ({free / 1024**3:.1f} GiB), and a clean-up would free nothing",
                 severity="HIGH", category="kernel", fingerprint=LOW_SPACE.get(health.engine, "kernel:low-free-space"),
@@ -3154,17 +3162,14 @@ def run_guard(
         free_bytes=free_bytes,
     )
     if apply:  # cooldown starts only once a cycle has really run
-        finished_at = time.time()
         with open(stamp, "w", encoding="utf-8") as fh:
-            fh.write(str(int(finished_at)))
+            fh.write(str(int(time.time())))
         summary = res.get("summary") or {}
-        reclaimed = _reclaimed_from_summary(summary)
         after_b = summary.get("df_free_after_bytes")
-        recorded_free = int(after_b) if not isinstance(after_b, bool) and isinstance(after_b, (int, float)) else int(free)
-        if reclaimed is not None and reclaimed < NO_PROGRESS_RECLAIMED_BYTES:
-            _write_no_progress(state_dir, finished_at, recorded_free, reclaimed)
-        else:
-            _clear_no_progress(state_dir)
+        ended_free = int(after_b) if not isinstance(after_b, bool) and isinstance(after_b, (int, float)) else now_free()
+        net = summary.get("net_free_bytes")
+        cycle = int(net) if not isinstance(net, bool) and isinstance(net, (int, float)) else 0
+        _rest_unless_it_helped(state_dir, max(ended_free - start_free, cycle), ended_free, out)
     out["action"] = "escalated-autopilot"
     out["autopilot"] = res["summary"]
     after = res["summary"]["df_free_after_bytes"]
