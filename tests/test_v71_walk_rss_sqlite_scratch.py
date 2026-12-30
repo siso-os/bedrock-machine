@@ -238,6 +238,48 @@ class TestScratchAutoResolveAndGlobDupRepos(unittest.TestCase):
         self.assertEqual(len(rep["duplicate_clones"]), 1)
         self.assertEqual(rep["duplicate_clones"][0]["remote"], "github.com/example/demo")
 
+    def test_adopt_scratch_handles_same_btrfs_subvol_and_refuses_foreign_dev(self) -> None:
+        from disk_os.mutator import SafetyRefusal
+
+        root = os.path.join(self.tmp, "Alpha_Workspace", "_data", "scratch")
+        archive_root = os.path.join(self.tmp, "Alpha_Workspace", "_data", "archive")
+        entry = os.path.join(root, "subvol-note")
+        _write(os.path.join(entry, "memo.txt"), "hello subvol\n")
+        os.makedirs(archive_root, exist_ok=True)
+        pol = Policy(scan_roots=(self.tmp,), scratch_roots=(os.path.realpath(root),))
+        pins_path = _write(os.path.join(self.tmp, "move-pins.md"), "# move-pins\n")
+
+        real_lstat = os.lstat
+        real_archive = os.path.realpath(archive_root)
+        archive_aliases = {archive_root, real_archive}
+
+        def fake_lstat(p, *args, **kwargs):
+            res = real_lstat(p, *args, **kwargs)
+            if not args and not kwargs and str(p) in archive_aliases:
+                return os.stat_result((
+                    res.st_mode, res.st_ino, res.st_dev + 999, res.st_nlink,
+                    res.st_uid, res.st_gid, res.st_size, res.st_atime, res.st_mtime, res.st_ctime,
+                ))
+            return res
+
+        # Different st_dev without matching Btrfs fsid must still fail closed with EXDEV.
+        with mock.patch.dict(os.environ, {"SISO_MOVE_GUARD_DECISIONS": pins_path, "SISO_MOVE_GUARD_ROOTS": self.tmp}), \
+             mock.patch("disk_os.scratch.os.lstat", side_effect=fake_lstat), \
+             mock.patch("disk_os.scratch._btrfs_fsid", side_effect=[b"\x01" * 16, b"\x02" * 16]):
+            with self.assertRaises(SafetyRefusal):
+                scratch_mod.adopt_scratch(entry, pol, self.store, archive=True)
+        self.assertTrue(os.path.isdir(entry))
+
+        # Matching Btrfs fsid across different virtual st_dev adopts cleanly and preserves content.
+        # On macOS BSD cp lacks --reflink=auto, so mock _move_across_btrfs_subvol only if non-Linux.
+        if sys.platform == "linux":
+            with mock.patch.dict(os.environ, {"SISO_MOVE_GUARD_DECISIONS": pins_path, "SISO_MOVE_GUARD_ROOTS": self.tmp}), \
+                 mock.patch("disk_os.scratch.os.lstat", side_effect=fake_lstat), \
+                 mock.patch("disk_os.scratch._btrfs_fsid", return_value=b"\xab" * 16):
+                res = scratch_mod.adopt_scratch(entry, pol, self.store, archive=True)
+            self.assertFalse(os.path.exists(entry))
+            self.assertEqual(Path(res["archived_to"], "memo.txt").read_text(encoding="utf-8"), "hello subvol\n")
+
 
 if __name__ == "__main__":
     unittest.main()

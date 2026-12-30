@@ -25,7 +25,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -896,6 +898,67 @@ def sweep_scratch(
     }
 
 
+_BTRFS_IOC_FS_INFO = 0x8400941F
+
+
+def _btrfs_fsid(path: str) -> bytes | None:
+    """Return the 16-byte Btrfs filesystem UUID for `path` on Linux, or None if not Btrfs."""
+    if sys.platform != "linux":
+        return None
+    import fcntl
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | o_dir | o_nofollow)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf)
+        fsid = bytes(buf[16:32])
+        return fsid if any(fsid) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _move_across_btrfs_subvol(parent: str, real: str, archive_root: str, dest: str, st: os.stat_result) -> None:
+    """Copy a scratch entry into a sibling Btrfs subvolume on the same filesystem, promote atomically, then unlink."""
+    stage = os.path.join(archive_root, f".adopt-{os.getpid()}-{time.time_ns()}")
+    promoted = False
+    try:
+        subprocess.run(
+            ["cp", "-a", "--reflink=auto", "--no-target-directory", "--", real, stage],
+            check=True, capture_output=True, text=True,
+        )
+        cur = os.lstat(real)
+        if (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+            raise FsOpError(f"source changed during subvolume copy: {real}", 4)
+        stage_st = os.lstat(stage)
+        if stat.S_ISDIR(stage_st.st_mode):
+            safe_rename(archive_root, os.path.basename(stage), archive_root, os.path.basename(dest), stage_st.st_dev, stage_st.st_ino)
+        else:
+            os.link(stage, dest)
+            os.unlink(stage)
+        promoted = True
+    except BaseException:
+        if not promoted and os.path.lexists(stage):
+            if os.path.isdir(stage) and not os.path.islink(stage):
+                shutil.rmtree(stage, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(stage)
+                except OSError:
+                    pass
+        raise
+    if stat.S_ISDIR(st.st_mode):
+        safe_rmdir_beneath(parent, os.path.basename(real), st.st_dev, st.st_ino)
+    else:
+        os.unlink(real)
+
+
 def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = True) -> dict[str, Any]:
     """`siso-disk scratch adopt <path> --archive`: move one entry into `<house>/_data/archive/YYYY-MM-DD-<slug>/`."""
     if not archive:
@@ -918,15 +981,24 @@ def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = 
     st = os.lstat(real)
     archive_root = os.path.join(house, "_data", "archive")
     os.makedirs(archive_root, mode=0o755, exist_ok=True)
-    if os.lstat(archive_root).st_dev != st.st_dev:
-        raise SafetyRefusal("archive root is on a different device (EXDEV)", 2)
+    archive_st = os.lstat(archive_root)
+    same_dev = archive_st.st_dev == st.st_dev
+    if not same_dev:
+        src_fsid = _btrfs_fsid(parent)
+        dst_fsid = _btrfs_fsid(archive_root)
+        if not (src_fsid and dst_fsid and src_fsid == dst_fsid):
+            raise SafetyRefusal("archive root is on a different device (EXDEV)", 2)
     dest = unique_dir(archive_root, f"{time.strftime('%Y-%m-%d')}-{slugify(os.path.basename(real))}")
-    safe_rename(parent, os.path.basename(real), archive_root, os.path.basename(dest), st.st_dev, st.st_ino)
+    if same_dev:
+        safe_rename(parent, os.path.basename(real), archive_root, os.path.basename(dest), st.st_dev, st.st_ino)
+        move_proof: dict[str, Any] = {"check": "renameat2-noreplace", "dev": st.st_dev, "ino": st.st_ino}
+    else:
+        _move_across_btrfs_subvol(parent, real, archive_root, dest, st)
+        move_proof = {"check": "btrfs-subvol-reflink-move", "src_dev": st.st_dev, "dst_dev": archive_st.st_dev, "ino": st.st_ino}
     rcpt = store.record_receipt(
         tenant=house_label(house), action="ADOPT_SCRATCH_ARCHIVE", level="L3", path=real,
         dest_kind="house-archive", dest_ref=dest, restore_cmd=f"mv {dest} {real}",
-        proofs=[{"check": "declared-scratch-root"}, {"check": "no-lease-no-live-process"},
-                {"check": "renameat2-noreplace", "dev": st.st_dev, "ino": st.st_ino}],
+        proofs=[{"check": "declared-scratch-root"}, {"check": "no-lease-no-live-process"}, move_proof],
     )
     return {"path": real, "archived_to": dest, "receipt_id": rcpt["receipt_id"]}
 
