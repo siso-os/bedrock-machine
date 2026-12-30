@@ -7,6 +7,7 @@ looks for a CoW-capable temp dir ($SISO_DISK_TEST_DIR, ~/.cache, the system temp
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ctypes.util
 import json
@@ -525,6 +526,31 @@ class GuardTests(unittest.TestCase):
             self._guard_at(clock, 1.1, 24, start)
             self._guard_at(clock, 1.6, 24, start)
             self.assertEqual(sweep.call_count, 3)  # its time ran out, so the next one goes on
+            self.assertEqual({call.kwargs["budget_s"] for call in sweep.call_args_list}, {600.0})
+
+    def test_a_turn_of_sharing_is_long_when_space_is_short_and_time_is_not(self) -> None:
+        # Two minutes shared 0.8 GiB every half hour, and new files took more than that.
+        self.policy = Policy(policy_source=os.path.join(self.tmp, "policy.json"), share={"roots": [self.tmp]})
+        done = {"skipped": {}, "shared": 0, "stopped": True}
+        for free_gib, slow_part_s, turn in ((24, 0, 600.0), (24, 121, 120.0), (60, 0, 120.0)):
+            with self.subTest(free_gib=free_gib, slow_part_s=slow_part_s), \
+                 mock.patch("disk_os.autopilot.time", wraps=time) as clock, \
+                 mock.patch("disk_os.autopilot.run_autopilot", return_value={"summary": {"df_free_after_bytes": 0, "total_reclaimed_bytes": 2 * 1024**3}}), \
+                 mock.patch("disk_os.autopilot._guard_tmpfs", return_value=None), \
+                 mock.patch("disk_os.autopilot._clear_tmp", return_value={"reaped_count": 0}), \
+                 mock.patch("disk_os.autopilot.share.sweep", return_value=done) as sweep:
+                start = time.time()
+
+                def watch(*_args: object, at: float = start + slow_part_s) -> dict:
+                    clock.time.return_value = at
+                    return {}
+
+                with mock.patch("disk_os.autopilot.usage.watch", side_effect=watch):
+                    self._guard_at(clock, 0, free_gib, start)
+                self.assertEqual(sweep.call_args.kwargs["budget_s"], turn)
+            for note in ("guard-no-progress.json", "guard-last-share"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.tmp, note))
 
     def test_a_run_that_freed_a_gib_or_has_copies_left_to_remove_is_not_followed_by_a_rest(self) -> None:
         from disk_os.autopilot import _rest_unless_it_helped

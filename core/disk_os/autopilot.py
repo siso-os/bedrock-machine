@@ -2576,6 +2576,7 @@ TMP_SHORT_STAMP = "guard-last-tmp-clearing"
 FINISHED_STAMP = "guard-last-finished-copies"
 SAVES_STAMP = "guard-saves.stamp"
 SHARE_STAMP = "guard-last-share"
+SHARE_TURN_S, SHARE_LONG_TURN_S = 120.0, 600.0  # measured on 30 Dec 2026: 0.6 to 0.9 GiB in the first, 3 to 4 in the second
 ANYWHERE_STAMP = "guard-last-share-anywhere"
 SAVE_ROOM = 2 * 1024**3  # a save writes a little before it goes up
 ALARM_STAMP = "guard-alarm-told"
@@ -2770,10 +2771,11 @@ def share_files(run: Callable[[], dict[str, Any]], apply: bool, fingerprint: str
     return out
 
 
-def _share_copies(policy: Policy, store: LeaseStore, apply: bool, state_dir: str, issues_path: str | None) -> dict[str, Any]:
+def _share_copies(policy: Policy, store: LeaseStore, apply: bool, state_dir: str, issues_path: str | None, long: bool = False) -> dict[str, Any]:
     """One turn of `share.sweep`. When its time ran out first, the next guard goes on instead of waiting an hour."""
+    turn = SHARE_LONG_TURN_S if long else SHARE_TURN_S
     with _phase_lock(os.path.join(state_dir, "heavy.lock"), apply):
-        out = share_files(lambda: share.sweep(policy, store, apply), apply, "share:failed", "Working copies cannot share their files", issues_path)
+        out = share_files(lambda: share.sweep(policy, store, apply, budget_s=turn), apply, "share:failed", "Working copies cannot share their files", issues_path)
     if apply and out.get("stopped"):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(state_dir, SHARE_STAMP))
@@ -3007,7 +3009,7 @@ def run_guard(
     the policy's `aim_gib`, after a third of their quiet hours. Then unsaved work goes to GitHub (INV-40), once an hour.
 
     Below the floor, a full run that freed less than a GiB is followed by three hours of cheap ones: free space, the alarm,
-    the temporary folders and two minutes of sharing (INV-41). Under 10 GiB there is no such rest.
+    the temporary folders and ten minutes of sharing (INV-41). Under 10 GiB there is no such rest.
 
     Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
     lowered age gates under its own 15-minute cooldown (INV-25).
@@ -3035,8 +3037,8 @@ def run_guard(
                     out["tmp"] = tmp_out
                 if "sweep" not in (tmp_out or {}):
                     out["cleared_tmp"] = _clear_tmp(policy, store, URGENT_TMP_S if is_urgent(policy, free, floor_b) else 3600.0)
-                if policy.share and _due(store, SHARE_STAMP, 3600.0):  # two minutes at most, and packages keep coming in
-                    out["share"] = _share_copies(policy, store, apply, state_dir, issues_path)
+                if policy.share and _due(store, SHARE_STAMP, 3600.0):  # packages keep coming in meanwhile
+                    out["share"] = _share_copies(policy, store, apply, state_dir, issues_path, long=True)
                 out.update(
                     action="cooldown",
                     cooldown_skipped=True,
@@ -3083,7 +3085,9 @@ def run_guard(
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(state_dir, SAVES_STAMP))
     if policy.share and (not apply or _due(store, SHARE_STAMP, look_every)):
-        out["share"] = _share_copies(policy, store, apply, state_dir, issues_path)
+        # Longer while space is short, but only when nothing slow came before it: the whole run has a time limit.
+        long = apply and free < floor_b and time.time() - now < SHARE_TURN_S
+        out["share"] = _share_copies(policy, store, apply, state_dir, issues_path, long=long)
     if policy.share.get("folders"):
         role = _store_profile_role(policy, store)
         is_mac_client = role in ("mac-client", "mac-client-local-only")
