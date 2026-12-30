@@ -2770,6 +2770,16 @@ def share_files(run: Callable[[], dict[str, Any]], apply: bool, fingerprint: str
     return out
 
 
+def _share_copies(policy: Policy, store: LeaseStore, apply: bool, state_dir: str, issues_path: str | None) -> dict[str, Any]:
+    """One turn of `share.sweep`. When its time ran out first, the next guard goes on instead of waiting an hour."""
+    with _phase_lock(os.path.join(state_dir, "heavy.lock"), apply):
+        out = share_files(lambda: share.sweep(policy, store, apply), apply, "share:failed", "Working copies cannot share their files", issues_path)
+    if apply and out.get("stopped"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(state_dir, SHARE_STAMP))
+    return out
+
+
 def report_big_folders(index_db_path: str, policy: Policy, store: LeaseStore, issues_path: str | None = None) -> list[dict[str, Any]]:
     """One issue for each folder over its limit and each big one without an owner or a limit. It closes when put right."""
     with contextlib.closing(sqlite3.connect(f"file:{index_db_path}?mode=ro", uri=True, timeout=2.0)) as conn:
@@ -2996,8 +3006,8 @@ def run_guard(
     Then, whatever the floor says, finished working copies go (INV-33), once an hour, or every six while there is room; below the floor, or below
     the policy's `aim_gib`, after a third of their quiet hours. Then unsaved work goes to GitHub (INV-40), once an hour.
 
-    Below the floor, a full run that freed less than a GiB is followed by three hours of cheap ones: free space, the alarm
-    and the temporary folders. Under 10 GiB there is no such rest.
+    Below the floor, a full run that freed less than a GiB is followed by three hours of cheap ones: free space, the alarm,
+    the temporary folders and two minutes of sharing (INV-41). Under 10 GiB there is no such rest.
 
     Independently, a tmpfs `tmp_roots` entry at or above `tmp_pressure_pct` triggers a tmp-only sweep with
     lowered age gates under its own 15-minute cooldown (INV-25).
@@ -3025,6 +3035,8 @@ def run_guard(
                     out["tmp"] = tmp_out
                 if "sweep" not in (tmp_out or {}):
                     out["cleared_tmp"] = _clear_tmp(policy, store, URGENT_TMP_S if is_urgent(policy, free, floor_b) else 3600.0)
+                if policy.share and _due(store, SHARE_STAMP, 3600.0):  # two minutes at most, and packages keep coming in
+                    out["share"] = _share_copies(policy, store, apply, state_dir, issues_path)
                 out.update(
                     action="cooldown",
                     cooldown_skipped=True,
@@ -3071,11 +3083,7 @@ def run_guard(
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(state_dir, SAVES_STAMP))
     if policy.share and (not apply or _due(store, SHARE_STAMP, look_every)):
-        with _phase_lock(heavy_lock_path, apply):
-            out["share"] = share_files(lambda: share.sweep(policy, store, apply), apply, "share:failed", "Working copies cannot share their files", issues_path)
-        if apply and out["share"].get("stopped"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(os.path.join(state_dir, SHARE_STAMP))
+        out["share"] = _share_copies(policy, store, apply, state_dir, issues_path)
     if policy.share.get("folders"):
         role = _store_profile_role(policy, store)
         is_mac_client = role in ("mac-client", "mac-client-local-only")
