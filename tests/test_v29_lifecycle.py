@@ -685,7 +685,7 @@ class OpsTests(V29Base):
         data, _ = _cmd_doctor(pol, db)
         self.assertNotIn("units-stale", [f["code"] for f in data["findings"]])
         timer = os.path.join(self.home, ".config", "systemd", "user", "siso-disk-guard.timer")
-        write(timer, read(timer).replace("*:0/15", "hourly"))
+        write(timer, read(timer).replace("*:0/30", "hourly"))
         data, _ = _cmd_doctor(pol, db)
         stale = [f for f in data["findings"] if f["code"] == "units-stale"]
         self.assertEqual(len(stale), 1)
@@ -785,8 +785,14 @@ class OpsTests(V29Base):
         res = fleet.install_agent("linux-workstation", home_dir=self.home, enable_schedulers=False)
         unit_dir = os.path.join(self.home, ".config", "systemd", "user")
         timer = os.path.join(unit_dir, "siso-disk-guard.timer")
-        self.assertIn("OnCalendar=*:0/15", read(timer))
+        self.assertIn("OnCalendar=*:0/30", read(timer))
         self.assertIn("siso-disk-guard.timer", res["units_changed"])
+        fp_timer = os.path.join(unit_dir, "siso-disk-fingerprint.timer")
+        self.assertIn("OnUnitActiveSec=30min", read(fp_timer))
+        guard_svc = read(os.path.join(unit_dir, "siso-disk-guard.service"))
+        self.assertIn("TimeoutStartSec=180", guard_svc)
+        self.assertIn("MemoryHigh=256M", guard_svc)
+        self.assertIn("MemoryMax=512M", guard_svc)
         pol_path = os.path.join(self.home, ".config", "siso-disk", "policy.json")
         pol = load(pol_path)
         self.assertEqual(pol["primary_repo_roots"], [os.path.join(self.home, "Projects")])
@@ -813,7 +819,7 @@ class OpsTests(V29Base):
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())["data"]
         self.assertEqual(data["units_changed"], ["siso-disk-guard.timer"])
-        self.assertIn("OnCalendar=*:0/15", read(timer))
+        self.assertIn("OnCalendar=*:0/30", read(timer))
         self.assertEqual(load(pol_path), {"sentinel": True})
         self.assertEqual(fleet.install_agent("linux-workstation", home_dir=self.home, refresh_units=True,
                                              dry_run=True)["units_stale"], [])
