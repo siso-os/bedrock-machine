@@ -132,9 +132,39 @@ def _under(path: str, names: set[str]) -> bool:
     return any((name.rstrip(os.sep) or os.sep) == target or name.startswith(prefix) for name in names)
 
 
+def _as_fetched(copy: str, name: str, policy: Policy) -> bool:
+    """Whether ignored `name` lies in a folder that a tool fetches at a pinned version and nobody edited since.
+
+    The policy names such a folder with the stamp file its fetch writes last (`finished_copies.fetched`). No stamp, or
+    anything in the entry newer than the stamp, may be somebody's work, so the entry keeps its copy."""
+    rel = name.rstrip("/")
+    for rule in policy.finished_copies.get("fetched", ()):
+        folder = rule["folder"].rstrip("/")
+        if rel == rule["stamp"]:
+            return True
+        if rel != folder and not rel.startswith(folder + "/"):
+            continue
+        try:
+            fetched = os.lstat(os.path.join(copy, rule["stamp"])).st_mtime_ns
+            entry = os.path.join(copy, rel)
+            if os.lstat(entry).st_mtime_ns > fetched:
+                return False
+            for cur, dirs, files in os.walk(entry, onerror=_unreadable):
+                if any(os.lstat(os.path.join(cur, one)).st_mtime_ns > fetched for one in (*dirs, *files)):
+                    return False
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def _unreadable(error: OSError) -> None:
+    raise Keep(f"unreadable:{error}")
+
+
 def _only_rebuilt(copy: str, policy: Policy, saved: bool = False) -> None:
     """Nothing changed, nothing new (or all of it `saved`), and every ignored entry is a folder a build or an installer
-    makes again."""
+    makes again, or one fetched at a pinned version and left as it came."""
     allow = {*policy.hibernation_dirs, *policy.finished_copies.get("rebuilt", ())}
     listed = _git(copy, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching",
                   "--no-renames")
@@ -144,7 +174,7 @@ def _only_rebuilt(copy: str, policy: Policy, saved: bool = False) -> None:
                 continue
             raise Keep("unsaved-work")
         name = item[3:]
-        if not is_regenerable_rel(name, allow):
+        if not is_regenerable_rel(name, allow) and not _as_fetched(copy, name, policy):
             raise Keep(f"ignored-file:{name[:80]}")
         entry = os.path.join(copy, name.rstrip("/"))
         if not INSTALLED.isdisjoint(name.split("/")):
@@ -163,10 +193,7 @@ def _only_rebuilt(copy: str, policy: Policy, saved: bool = False) -> None:
 
 
 def _nothing_private(folder: str) -> None:
-    def unreadable(error: OSError) -> None:
-        raise Keep(f"unreadable:{error}")
-
-    for cur, dirs, files in os.walk(folder, onerror=unreadable):
+    for cur, dirs, files in os.walk(folder, onerror=_unreadable):
         if ".git" in dirs or ".git" in files or ({"objects", "refs"} <= set(dirs) and "HEAD" in files):
             raise Keep("another-repository-inside")
         dirs[:] = [name for name in dirs if name not in INSTALLED]

@@ -23,7 +23,8 @@ _archive/  retired code                       nothing may use it
 - **Guarding.** `gate.py` lets as many heavy jobs start as fit in memory. `spaces.py` gives a command a folder of its own that is removed
   afterwards. `move_guard.py` refuses to move a folder that others depend on.
 - **Cleaning.** `autopilot.py` removes what can be rebuilt. Before that it checks for unsaved work, open files, running services and leases.
-  When one of those checks cannot answer, the folder stays.
+  When one of those checks cannot answer, the folder stays. A folder that a tool fetches at a pinned version can go with its finished
+  copy: name it in `finished_copies.fetched` as `{"folder": "app/kit", "stamp": "app/.kit-stamp"}`. Anything in it newer than the stamp stays.
 - **Policy.** `policy.json` on the machine names what may be cleaned and what never may (`sacred_paths`). Without that file nothing is deleted.
 
 Only `~/.siso/userdata`, `~/.siso/backups` and system folders are protected by name. **Put every other folder that must never be
