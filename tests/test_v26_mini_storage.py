@@ -553,7 +553,8 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn("IOSchedulingClass=idle", svc)  # it got nothing done on a busy disk, which is when it matters
         timer = units["siso-disk-guard.timer"]
         self.assertIn("OnUnitInactiveSec=30min", timer)  # counts from the end of a run, so two never touch
-        self.assertIn("OnActiveSec=30min", timer)  # the first run after a start: a service that never ran has no end
+        self.assertIn("OnBootSec=30min", timer)  # the first run after a start: a service that never ran has no end
+        self.assertNotIn("OnActiveSec", timer)  # every daemon-reload would start it again and cut the rest short
         self.assertNotIn("OnCalendar", timer)
         self.assertIn("OnUnitActiveSec=30min", units["siso-disk-fingerprint.timer"])
 

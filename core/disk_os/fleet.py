@@ -765,11 +765,13 @@ CPUQuota=40%
 ExecStart=-{bin_path} fleet --notify-below 15
 ExecStart={bin_path} guard --apply --floor {GUARD_FLOOR_GIB.get(profile, 25.0):g}
 """,
+        # OnBootSec, for a service that never ran and so has no end. OnActiveSec starts again at every daemon-reload, and each
+        # reload then cost one more run (30 Dec: 4 minutes after the last had ended).
         "siso-disk-guard.timer": """[Unit]
 Description=Run the SISO Disk OS floor and tmpfs guard 30 minutes after its last run ended
 
 [Timer]
-OnActiveSec=30min
+OnBootSec=30min
 OnUnitInactiveSec=30min
 RandomizedDelaySec=60
 
