@@ -43,8 +43,8 @@
       "macos-15-intel"
     ],
     "total_tests": 1183,
-    "shared_tests": 1134,
-    "linux_only_tests": 24,
+    "shared_tests": 1133,
+    "linux_only_tests": 25,
     "macos_only_tests": 25
   },
   "native": {

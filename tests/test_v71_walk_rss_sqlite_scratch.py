@@ -16,12 +16,9 @@ from unittest import mock
 from disk_os import autopilot, cli, dup_repos, native_fast, scratch as scratch_mod, tracker
 from disk_os.leases import LeaseStore
 from disk_os.policy import Policy
+from tests.only_on import LINUX
 
 PKG_ROOT = Path(__file__).resolve().parent.parent
-
-
-def _has_c_compiler() -> bool:
-    return bool(shutil.which("cc") or shutil.which("clang") or shutil.which("gcc"))
 
 
 def _write(path: str, data: str = "x\n") -> str:
@@ -41,16 +38,14 @@ def _age_tree(path: str, hours: float) -> None:
     os.utime(path, (ts, ts))
 
 
+@LINUX
 class TestLinuxNativeWalkVmHWM(unittest.TestCase):
     def setUp(self) -> None:
-        if not _has_c_compiler():
-            self.skipTest("no C compiler available")
         self.tmp = tempfile.mkdtemp(prefix="diskos_v71_rss_")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux fork/exec ru_maxrss inheritance check")
     def test_native_walk_ignores_inherited_parent_maxrss(self) -> None:
         for i in range(25):
             _write(os.path.join(self.tmp, "sub", f"file_{i}.txt"), f"payload {i}\n")

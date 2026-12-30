@@ -73,7 +73,7 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **1183** tests across **91** files (**1134** shared · **24** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated Python test suite (Linux + macOS CI parity) | **1183** tests across **91** files (**1133** shared · **25** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Native helpers & Rust workspace crates | **2** Rust crates ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), [`siso-uptime-agent`](core/native/uptime-agent/Cargo.toml), **91** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![forbid(unsafe_code)]` | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Shipped surface & kernel boundary fence | **18** `bin/` commands + **4** core module CLIs (**22** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
