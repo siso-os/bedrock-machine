@@ -505,6 +505,27 @@ class GuardTests(unittest.TestCase):
                 self.assertEqual(self._guard_at(clock, hours, 9.9, start)["action"], "escalated-autopilot")
                 self.assertEqual(full.call_count, n)
 
+    def test_a_resting_guard_still_shares_copies(self) -> None:
+        # On 30 Dec 2026 a machine lost 4 GB in one hour of such a rest: packages installed after the copies were made.
+        self.policy = Policy(policy_source=os.path.join(self.tmp, "policy.json"), share={"roots": [self.tmp]})
+        with open(os.path.join(self.tmp, "guard-no-progress.json"), "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "free_bytes": 25 * 1024**3, "reclaimed_bytes": 0}, fh)
+        done = {"skipped": {}, "shared": 9, "stopped": False}
+        start = time.time()
+        with mock.patch("disk_os.autopilot.run_autopilot", side_effect=AssertionError("it rests")), \
+             mock.patch("disk_os.autopilot._guard_tmpfs", return_value=None), \
+             mock.patch("disk_os.autopilot._clear_tmp", return_value={"reaped_count": 0}), \
+             mock.patch("disk_os.autopilot.share.sweep", return_value=done) as sweep, \
+             mock.patch("disk_os.autopilot.time", wraps=time) as clock:
+            first = self._guard_at(clock, 0, 24, start)
+            self.assertEqual((first["cooldown_reason"], first["share"]["shared"]), ("no-progress", 9))
+            self._guard_at(clock, 0.5, 24, start)
+            self.assertEqual(sweep.call_count, 1)  # every copy was seen: once an hour is enough
+            done["stopped"] = True
+            self._guard_at(clock, 1.1, 24, start)
+            self._guard_at(clock, 1.6, 24, start)
+            self.assertEqual(sweep.call_count, 3)  # its time ran out, so the next one goes on
+
     def test_a_run_that_freed_a_gib_or_has_copies_left_to_remove_is_not_followed_by_a_rest(self) -> None:
         from disk_os.autopilot import _rest_unless_it_helped
 
