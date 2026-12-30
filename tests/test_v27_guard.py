@@ -86,9 +86,11 @@ class GuardTelemetryTests(unittest.TestCase):
         guard.assert_called_once()
 
     def test_the_time_limit_is_longer_than_all_the_guards_own_budgets(self):
-        own = [inspect.signature(part).parameters["budget_s"].default for part in (finished.sweep, saves.sweep, share.sweep, share.anywhere)]
-        own += [autopilot.FIRST_AID_BUDGET_S, autopilot.GUARD_DEDUPE_BUDGET_S, autopilot.COMPRESS_BUDGET_S]
-        self.assertGreater(GUARD_LIMIT_S, 1.5 * sum(own))
+        before = [inspect.signature(part).parameters["budget_s"].default for part in (finished.sweep, saves.sweep)] + [autopilot.FIRST_AID_BUDGET_S]
+        after = [inspect.signature(share.anywhere).parameters["budget_s"].default, autopilot.GUARD_DEDUPE_BUDGET_S, autopilot.COMPRESS_BUDGET_S]
+        # The long turn of sharing comes only when what is before it took less than a short turn.
+        for own in ([*before, autopilot.SHARE_TURN_S, *after], [autopilot.SHARE_TURN_S, autopilot.SHARE_LONG_TURN_S, *after]):
+            self.assertGreater(GUARD_LIMIT_S, 1.5 * sum(own))
 
     def test_a_guard_that_is_ended_twice_in_a_row_is_an_issue_until_one_finishes(self):
         def about_it():
