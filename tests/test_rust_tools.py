@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import signal
 import subprocess
@@ -38,6 +39,10 @@ class Tools(unittest.TestCase):
         cls.addClassCleanup(cls.folder.cleanup)
         cls.env = {k: v for k, v in os.environ.items() if k not in ("SISO_NATIVE_DISABLE", "SISO_DISK_NATIVE_DISABLE", "SISO_DISK_NO_NATIVE")}
         cls.env["XDG_CACHE_HOME"] = str(Path(cls.folder.name) / "cache")
+        # tests/run.py gives each part an empty home. A cargo from rustup finds its compiler through the real one.
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        cls.env.setdefault("RUSTUP_HOME", str(home / ".rustup"))
+        cls.env.setdefault("CARGO_HOME", str(home / ".cargo"))
         # Same build path, without the slow optimizing. The crate jobs in ci.yml build the optimized helpers.
         cls.env.update(CARGO_PROFILE_RELEASE_OPT_LEVEL="0", CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
         # The first use builds. Two at once, as two services starting together would.
