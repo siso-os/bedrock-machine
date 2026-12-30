@@ -199,7 +199,7 @@ class SiteFacts(unittest.TestCase):
         self.assertEqual(counts["tests"], facts["parity"]["total_tests"])
         self.assertGreaterEqual(counts["mcpServers"], 1)
         self.assertGreaterEqual(counts["systemdUnits"], 2)
-        self.assertEqual(counts["rustCrates"], 1)
+        self.assertEqual(counts["rustCrates"], 2)
         self.assertGreater(counts["rustTests"], 0)
         self.assertEqual(facts["schemas"]["site_facts"], "siso.site-facts/2")
         self.assertIn("siso.client-health/2", facts["schemas"]["client_health"])

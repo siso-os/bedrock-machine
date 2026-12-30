@@ -32,6 +32,10 @@ cleaned in `sacred_paths`**, above all if you come from `siso-disk-os`, whose de
 `core/native` holds two optional C programs that make scans faster and Linux file moves safer. They are compiled on the machine when a
 compiler is there. Without one, Python does the reading.
 
+It also holds two Rust programs, with no dependencies and no unsafe code. `log-scrub` removes secrets from logs and can supervise the service that
+writes them. `uptime-agent` watches the machine and its local services and prints incident packets. `rust_tools.py` builds each one on first use
+and hands over to it. There is no fallback: a command that cannot run its helper stops, so no log passes through unscrubbed.
+
 On a Btrfs disk `spaces.py` makes each folder a subvolume. Linux lets a normal user delete one only when the disk is mounted with
 `user_subvol_rm_allowed`. Without that option, or root, an expired space stays in quarantine and the command ends with an error.
 

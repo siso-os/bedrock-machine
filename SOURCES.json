@@ -818,6 +818,105 @@
       "path": "packages/online",
       "files": [],
       "note": "Puts a machine online and keeps it there. It belongs here by ADR-0031 and moves in phase 2."
+    },
+    {
+      "name": "uptime-agent",
+      "repo": "private SISO Labs repository",
+      "commit": "dbcb8f4cd36ecad5ab58f13ca3e7a303608251c5",
+      "date": "2026-12-29",
+      "license": "MIT, published here by its owner",
+      "mode": "parameterized",
+      "files": [
+        {
+          "from": "src/json.rs",
+          "to": "core/native/uptime-agent/src/json.rs",
+          "mode": "copied"
+        },
+        {
+          "from": "src/state.rs",
+          "to": "core/native/uptime-agent/src/state.rs",
+          "mode": "parameterized",
+          "change": "neutral names in tests"
+        },
+        {
+          "from": "src/cgroup.rs",
+          "to": "core/native/uptime-agent/src/cgroup.rs",
+          "mode": "parameterized",
+          "change": "neutral unit and slice names; every unit in the folder is read"
+        },
+        {
+          "from": "src/config.rs",
+          "to": "core/native/uptime-agent/src/config.rs",
+          "mode": "parameterized",
+          "change": "neutral names; a dev config may not name any paging channel"
+        },
+        {
+          "from": "src/daemon.rs",
+          "to": "core/native/uptime-agent/src/daemon.rs",
+          "mode": "parameterized",
+          "change": "neutral schema names"
+        },
+        {
+          "from": "src/lib.rs",
+          "to": "core/native/uptime-agent/src/lib.rs",
+          "mode": "parameterized",
+          "change": "neutral names; unsafe code forbidden"
+        },
+        {
+          "from": "src/main.rs",
+          "to": "core/native/uptime-agent/src/main.rs",
+          "mode": "parameterized",
+          "change": "--version added; help goes to stdout; an endless loop without a pause is refused"
+        },
+        {
+          "from": "src/packet.rs",
+          "to": "core/native/uptime-agent/src/packet.rs",
+          "mode": "parameterized",
+          "change": "neutral schema, owners and routes; packets suggest only commands from a fixed read-only list"
+        },
+        {
+          "from": "src/probe.rs",
+          "to": "core/native/uptime-agent/src/probe.rs",
+          "mode": "parameterized",
+          "change": "neutral environment variables"
+        },
+        {
+          "from": "tests/integration.rs",
+          "to": "core/native/uptime-agent/tests/integration.rs",
+          "mode": "parameterized",
+          "change": "neutral names; command line checks added"
+        }
+      ],
+      "leftOut": []
+    },
+    {
+      "name": "log-supervisor",
+      "repo": "private SISO Labs repository",
+      "commit": "dbcb8f4cd36ecad5ab58f13ca3e7a303608251c5",
+      "date": "2026-12-29",
+      "license": "MIT, published here by its owner",
+      "mode": "parameterized",
+      "files": [
+        {
+          "from": "src/supervisor.rs",
+          "to": "core/native/log-scrub/src/supervise.rs",
+          "mode": "parameterized",
+          "change": "restart rules kept; signal handlers in unsafe code replaced by a second process that notices when the first one ends"
+        },
+        {
+          "from": "tests/supervisor.rs",
+          "to": "core/native/log-scrub/tests/supervise_tests.rs",
+          "mode": "parameterized",
+          "change": "neutral names; adds the kill, grace period and closed reader cases"
+        }
+      ],
+      "leftOut": [
+        {
+          "path": "src/scrub.rs",
+          "why": "The scrubber already here covers more kinds of secret.",
+          "tests": []
+        }
+      ]
     }
   ]
 }
