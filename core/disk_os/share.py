@@ -584,13 +584,15 @@ def _go_on(copy: str, lock: str) -> None:
     """Share the rest of a new copy now, while its owner already works in it. Left to `sweep` it never came (30 Dec, one Mini:
     47 copies of one repository, each still storing 650 to 717 MB of its own, because a busy disk did 41 of 26,000 files in
     `BORN_S`). Linux only: there the kernel shares in place, so an open or changing file is safe. In a unit of its own it
-    outlives the command that made the copy; one at a time and at idle priority it does not make a busy disk busier."""
+    outlives the command that made the copy, and one at a time it does not make a busy disk busier. Not the idle disk class:
+    under mq-deadline each read then waits up to 10 s for a quiet moment that never comes (30 Dec: 21 files read a second
+    against 526, and Git gave up)."""
     if _SYSTEM != "Linux":
         return
     tool = os.path.join(os.path.dirname(_script()), "siso-disk")
     with contextlib.suppress(OSError, subprocess.SubprocessError):  # no systemd here: `sweep` still comes by
-        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--property=Nice=19", "--property=IOSchedulingClass=idle",
-                        "--property=MemoryMax=512M", "--property=CPUQuota=40%", "flock", lock,
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--property=Nice=19", "--property=IOSchedulingClass=best-effort",
+                        "--property=IOSchedulingPriority=7", "--property=MemoryMax=512M", "--property=CPUQuota=40%", "flock", lock,
                         tool, "share", "--apply", "--budget", str(REST_S), copy],
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
 

@@ -750,13 +750,15 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """,
+        # Not the idle class: on a busy disk it reads 21 files a second against 526, and a busy disk is when the guard is needed.
         "siso-disk-guard.service": f"""[Unit]
 Description=30-minute SISO Disk OS guard (escalated autopilot below the disk floor, tmp-only sweep under tmpfs pressure)
 
 [Service]
 Type=oneshot
 Nice=19
-IOSchedulingClass=idle
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 TimeoutStartSec={GUARD_LIMIT_S}
 MemoryMax=512M
 CPUQuota=40%

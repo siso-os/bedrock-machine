@@ -13,7 +13,7 @@ import time
 import unittest
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
-from tests.only_on import MAC
+from tests.only_on import LINUX, MAC
 from unittest import mock
 
 from disk_os import share
@@ -185,7 +185,7 @@ class Share(Copies):
             share.born(self.add("third"), self.policy, self.store)
         go_on.assert_not_called()
 
-    @unittest.skipUnless(sys.platform == "linux", "only the Linux kernel shares a file in place")
+    @LINUX
     def test_the_rest_of_a_new_copy_is_shared_while_its_owner_works_in_it(self) -> None:
         self.switch_on()
         subprocess.run(["git", "config", "--global", f"hook.{share.HOOK}.enabled", "false"], check=True)
@@ -202,7 +202,7 @@ class Share(Copies):
             share._go_on(second, os.path.join(self.tmp, "rest.lock"))
         (argv,) = ran
         self.assertEqual(argv[:2], ["systemd-run", "--user"])  # outlives the command that made the copy
-        self.assertIn("--property=IOSchedulingClass=idle", argv)
+        self.assertNotIn("--property=IOSchedulingClass=idle", argv)  # it never ends on a busy disk
         run = argv[argv.index("flock"):]
         self.assertTrue(os.access(run[2], os.X_OK), run)
         with redirect_stdout(io.StringIO()):
