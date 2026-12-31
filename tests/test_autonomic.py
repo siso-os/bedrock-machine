@@ -138,10 +138,10 @@ class Sensor1RamSwapTmpfsTests(unittest.TestCase):
             pins = _make_pins(base)
             proc = _make_fake_proc(base)
 
-            # Swap >= 40% -> DEGRADED
+            # Constrained RAM (< 25% avail) + Swap >= 40% -> DEGRADED
             swap_warn = MemFacts(
                 mem_total_bytes=16 * GIB,
-                mem_available_bytes=8 * GIB,
+                mem_available_bytes=3 * GIB,  # 18.75% avail (< 25% healthy floor, > 15% RAM warn)
                 swap_total_bytes=10 * GIB,
                 swap_free_bytes=5 * GIB,  # 50% used
                 shm_used_bytes=64 * MIB,
@@ -154,10 +154,10 @@ class Sensor1RamSwapTmpfsTests(unittest.TestCase):
             self.assertEqual(r1["status"], STATUS_DEGRADED)
             self.assertIn("swap_usage_high", {f["code"] for f in r1["findings"]})
 
-            # Swap >= 70% -> CRITICAL (immediate escalate)
+            # Constrained RAM (< 25% avail) + Swap >= 70% -> CRITICAL (immediate escalate)
             swap_crit = MemFacts(
                 mem_total_bytes=16 * GIB,
-                mem_available_bytes=8 * GIB,
+                mem_available_bytes=3 * GIB,  # 18.75% avail
                 swap_total_bytes=10 * GIB,
                 swap_free_bytes=2 * GIB,  # 80% used
             )
@@ -201,6 +201,211 @@ class Sensor1RamSwapTmpfsTests(unittest.TestCase):
             )
             self.assertEqual(r5["status"], STATUS_DEGRADED)
             self.assertIn("shm_usage_high", {f["code"] for f in r5["findings"]})
+
+    def test_ram_aware_swap_thresholds_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pins = _make_pins(base)
+            proc = _make_fake_proc(base)
+            state_file = base / "state.json"
+
+            # (a) 45% swap with 35% MemAvailable and 0 OOM kills -> GREEN (no escalation loop)
+            healthy_ram_mod_swap = MemFacts(
+                mem_total_bytes=100 * GIB,
+                mem_available_bytes=35 * GIB,  # 35% avail (>= 25%)
+                swap_total_bytes=100 * GIB,
+                swap_free_bytes=55 * GIB,  # 45% swap used
+                swap_is_zram=True,
+            )
+            for cycle_idx in range(3):
+                r_ok = run_autonomic_cycle(
+                    host="h1", now_ts=NOW_TS + cycle_idx * 120, mem_facts=healthy_ram_mod_swap,
+                    oom_log_lines=(), pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                    disk_facts=_clean_disk(), process_facts=(), proc_root=proc, state_path=state_file,
+                )
+                self.assertEqual(r_ok["status"], STATUS_GREEN)
+                self.assertFalse(r_ok["escalate"])
+                self.assertEqual(r_ok["consecutive_unhealed"], 0)
+                self.assertNotIn("swap_usage_high", {f["code"] for f in r_ok["findings"]})
+
+            # (b) 45% swap with 15% MemAvailable -> DOES trigger swap_usage_high
+            low_ram_mod_swap = MemFacts(
+                mem_total_bytes=100 * GIB,
+                mem_available_bytes=15 * GIB,  # 15% avail (< 25%)
+                swap_total_bytes=100 * GIB,
+                swap_free_bytes=55 * GIB,  # 45% swap used
+            )
+            r_low = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=low_ram_mod_swap, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_low["status"], STATUS_DEGRADED)
+            self.assertIn("swap_usage_high", {f["code"] for f in r_low["findings"]})
+
+            # (c) >= 75% swap triggers swap_usage_high even with healthy RAM (35% avail),
+            #     and >= 90% swap triggers swap_usage_critical even with healthy RAM.
+            healthy_ram_high_swap = MemFacts(
+                mem_total_bytes=100 * GIB,
+                mem_available_bytes=35 * GIB,
+                swap_total_bytes=100 * GIB,
+                swap_free_bytes=25 * GIB,  # 75% used
+            )
+            r_high = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=healthy_ram_high_swap, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_high["status"], STATUS_DEGRADED)
+            self.assertIn("swap_usage_high", {f["code"] for f in r_high["findings"]})
+            swap_f = [f for f in r_high["findings"] if f["code"] == "swap_usage_high"][0]
+            self.assertEqual(swap_f["detail"]["effective_threshold_pct"], 75.0)
+            self.assertTrue(swap_f["detail"]["healthy_ram_relaxed"])
+
+            healthy_ram_crit_swap = MemFacts(
+                mem_total_bytes=100 * GIB,
+                mem_available_bytes=35 * GIB,
+                swap_total_bytes=100 * GIB,
+                swap_free_bytes=10 * GIB,  # 90% used
+            )
+            r_crit = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=healthy_ram_crit_swap, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_crit["status"], STATUS_CRITICAL)
+            self.assertTrue(r_crit["escalate"])
+            self.assertIn("swap_usage_critical", {f["code"] for f in r_crit["findings"]})
+
+            # Active OOM kill disables healthy-RAM swap relaxation at 45% swap
+            r_oom = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=healthy_ram_mod_swap,
+                oom_log_lines=[
+                    "2026-12-29T21:15:00Z host kernel: Out of memory: Killed process 999 (scratch-worker) anon-rss:512000kB"
+                ],
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_oom["status"], STATUS_DEGRADED)
+            codes_oom = {f["code"] for f in r_oom["findings"]}
+            self.assertIn("oom_kill_service", codes_oom)
+            self.assertIn("swap_usage_high", codes_oom)
+
+            # Explicit threshold overrides behave predictably
+            r_override_raise = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=healthy_ram_high_swap, oom_log_lines=(),
+                thresholds=AutonomicThresholds(swap_warn_pct=80.0, swap_crit_pct=95.0),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_override_raise["status"], STATUS_GREEN)
+
+            r_override_strict = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=healthy_ram_mod_swap, oom_log_lines=(),
+                thresholds=AutonomicThresholds(swap_healthy_ram_pct=101.0),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_override_strict["status"], STATUS_DEGRADED)
+            self.assertIn("swap_usage_high", {f["code"] for f in r_override_strict["findings"]})
+
+    def test_tmp_tmpfs_pressure_visibility_and_proc_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pins = _make_pins(base)
+            proc = _make_fake_proc(base)
+
+            # /tmp tmpfs at 35% -> GREEN, surfaced in metrics & summary
+            tmp_ok = MemFacts(
+                mem_total_bytes=16 * GIB,
+                mem_available_bytes=10 * GIB,
+                tmp_used_bytes=35 * MIB,
+                tmp_total_bytes=100 * MIB,
+                tmp_is_tmpfs=True,
+            )
+            r_ok = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=tmp_ok, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_ok["status"], STATUS_GREEN)
+            self.assertEqual(r_ok["sensors"]["ram_swap_tmpfs"]["metrics"]["tmp_used_pct"], 35.0)
+            self.assertIn("/tmp tmpfs 35.0% used", r_ok["summary"])
+
+            # /tmp tmpfs >= 45% -> DEGRADED (tmp_tmpfs_usage_high)
+            tmp_warn = MemFacts(
+                mem_total_bytes=16 * GIB,
+                mem_available_bytes=10 * GIB,
+                tmp_used_bytes=50 * MIB,
+                tmp_total_bytes=100 * MIB,
+                tmp_is_tmpfs=True,
+            )
+            r_warn = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=tmp_warn, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_warn["status"], STATUS_DEGRADED)
+            self.assertIn("tmp_tmpfs_usage_high", {f["code"] for f in r_warn["findings"]})
+
+            # /tmp tmpfs >= 80% -> CRITICAL (tmp_tmpfs_usage_critical)
+            tmp_crit = MemFacts(
+                mem_total_bytes=16 * GIB,
+                mem_available_bytes=10 * GIB,
+                tmp_used_bytes=85 * MIB,
+                tmp_total_bytes=100 * MIB,
+                tmp_is_tmpfs=True,
+            )
+            r_crit = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=tmp_crit, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_crit["status"], STATUS_CRITICAL)
+            self.assertTrue(r_crit["escalate"])
+            self.assertIn("tmp_tmpfs_usage_critical", {f["code"] for f in r_crit["findings"]})
+
+            # Non-tmpfs /tmp at 90% does NOT fire tmp_tmpfs_usage_*
+            tmp_disk = MemFacts(
+                mem_total_bytes=16 * GIB,
+                mem_available_bytes=10 * GIB,
+                tmp_used_bytes=90 * MIB,
+                tmp_total_bytes=100 * MIB,
+                tmp_is_tmpfs=False,
+            )
+            r_disk = run_autonomic_cycle(
+                host="h1", now_ts=NOW_TS, mem_facts=tmp_disk, oom_log_lines=(),
+                pin_register_paths=(pins,), local_pins_path=base / "x.json",
+                disk_facts=_clean_disk(), process_facts=(), proc_root=proc,
+            )
+            self.assertEqual(r_disk["status"], STATUS_GREEN)
+
+            # Synthetic /proc/swaps and /proc/mounts helpers
+            swaps_zram = base / "swaps_zram"
+            swaps_zram.write_text(
+                "Filename\tType\tSize\tUsed\tPriority\n"
+                "/dev/zram0 partition 8388604 3500000 100\n",
+                encoding="utf-8",
+            )
+            swaps_disk = base / "swaps_disk"
+            swaps_disk.write_text(
+                "Filename\tType\tSize\tUsed\tPriority\n"
+                "/swapfile file 8388604 100000 10\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(autonomic._detect_zram_swap(swaps_zram))
+            self.assertFalse(autonomic._detect_zram_swap(swaps_disk))
+
+            mounts_file = base / "mounts"
+            mounts_file.write_text(
+                "/dev/nvme0n1p2 / btrfs rw 0 0\n"
+                f"tmpfs {os.path.realpath(base)} tmpfs rw,nosuid,nodev 0 0\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(autonomic._path_is_tmpfs(base, mounts_file))
+            mounts_root_only = base / "mounts_root_only"
+            mounts_root_only.write_text("/dev/nvme0n1p2 / btrfs rw 0 0\n", encoding="utf-8")
+            self.assertFalse(autonomic._path_is_tmpfs(base, mounts_root_only))
 
 
 class SafeReaperInvariantsTests(unittest.TestCase):
@@ -523,6 +728,78 @@ class SafeReaperInvariantsTests(unittest.TestCase):
             self.assertTrue(pg_shm.is_file())
             self.assertEqual(r_perm["skipped"][0]["reason"], "comm_permission_denied")
 
+    def test_pg_shm_per_segment_reap_with_live_postgres_and_fail_closed_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            shm = base / "shm"
+            shm.mkdir()
+
+            def _make_pg_shm(name: str, age_sec: int, size_bytes: int = 4096) -> Path:
+                p = shm / name
+                p.write_bytes(b"p" * size_bytes)
+                os.chmod(p, 0o600)
+                old_m = NOW_TS - age_sec
+                os.utime(p, (old_m, old_m))
+                return p
+
+            live_mapped = _make_pg_shm("PostgreSQL.111111", age_sec=7200)
+            live_fd = _make_pg_shm("PostgreSQL.222222", age_sec=7200)
+            young_orphan = _make_pg_shm("PostgreSQL.333333", age_sec=300)
+            dead_orphan = _make_pg_shm("PostgreSQL.999999", age_sec=7200, size_bytes=8192)
+
+            # Standing live postgres PID with readable /proc/<pid>/maps mapping ONLY PostgreSQL.111111,
+            # plus another live PID holding PostgreSQL.222222 open in /proc/<pid>/fd.
+            proc = _make_fake_proc(base / "p-live-pg")
+            (proc / "40001").mkdir()
+            (proc / "40001" / "comm").write_text("postgres\n", encoding="utf-8")
+            (proc / "40001" / "maps").write_text(
+                f"fffee4e94000-fffee4ea0000 rw-s 00000000 00:1d 61971004 {live_mapped}\n",
+                encoding="utf-8",
+            )
+            (proc / "40002" / "fd").mkdir(parents=True)
+            (proc / "40002" / "comm").write_text("postgres\n", encoding="utf-8")
+            (proc / "40002" / "maps").write_text("", encoding="utf-8")
+            os.symlink(str(live_fd), proc / "40002" / "fd" / "5")
+
+            res = reap_dead_ephemeral_dirs(
+                roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, dry_run=False, proc_root=proc
+            )
+            self.assertTrue(res["ok"])
+            reaped_paths = {a["path"] for a in res["actions"] if a["applied"]}
+            self.assertEqual(reaped_paths, {str(dead_orphan)})
+            self.assertFalse(dead_orphan.exists(), "Unreferenced aged PostgreSQL.* must be reaped")
+            self.assertTrue(live_mapped.is_file(), "Live mapped PostgreSQL.* must be preserved")
+            self.assertTrue(live_fd.is_file(), "Live fd-open PostgreSQL.* must be preserved")
+            self.assertTrue(young_orphan.is_file(), "Young PostgreSQL.* must respect age threshold")
+
+            skipped = {s["path"]: s["reason"] for s in res["skipped"]}
+            self.assertEqual(skipped[str(live_mapped)], "live_proc_reference")
+            self.assertEqual(skipped[str(live_fd)], "live_proc_reference")
+            self.assertEqual(skipped[str(young_orphan)], "too_young")
+
+            # Fail-closed fallback: if live postgres PID's /proc/<pid>/maps raises PermissionError,
+            # an unreferenced aged segment is conservatively preserved.
+            orphan2 = _make_pg_shm("PostgreSQL.777777", age_sec=7200)
+            proc_unreadable = _make_fake_proc(base / "p-unreadable-maps")
+            (proc_unreadable / "40003").mkdir()
+            (proc_unreadable / "40003" / "comm").write_text("postgres\n", encoding="utf-8")
+            maps_p = proc_unreadable / "40003" / "maps"
+            maps_p.write_text("", encoding="utf-8")
+            real_open = open
+
+            def _deny_maps(path: object, *args: object, **kwargs: object) -> object:
+                if Path(str(path)) == maps_p:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return real_open(path, *args, **kwargs)  # type: ignore[call-overload]
+
+            with mock.patch("builtins.open", side_effect=_deny_maps):
+                r_denied = reap_dead_ephemeral_dirs(
+                    roots=(shm,), max_age_sec=1800, now_ts=NOW_TS, dry_run=False, proc_root=proc_unreadable
+                )
+            self.assertTrue(orphan2.is_file(), "Unreadable postgres maps must fail closed and preserve segment")
+            denied_skipped = {s["path"]: s["reason"] for s in r_denied["skipped"]}
+            self.assertEqual(denied_skipped[str(orphan2)], "live_postgres_maps_unreadable")
+
     def test_critical_pressure_uses_600s_reap_window(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -543,10 +820,10 @@ class SafeReaperInvariantsTests(unittest.TestCase):
             self.assertTrue(mid_aged.exists())
             self.assertEqual(r_norm["sensors"]["reaper"]["max_age_sec"], 1800)
 
-            # Under critical swap pressure -> 600s window reaps it!
+            # Under critical swap pressure (>= 90% even with healthy RAM) -> 600s window reaps it!
             crit_mem = MemFacts(
                 mem_total_bytes=16 * GIB, mem_available_bytes=8 * GIB,
-                swap_total_bytes=10 * GIB, swap_free_bytes=2 * GIB,  # 80% swap
+                swap_total_bytes=10 * GIB, swap_free_bytes=1 * GIB,  # 90% swap
             )
             r_crit = run_autonomic_cycle(
                 host="h1", now_ts=NOW_TS, heal=True, mem_facts=crit_mem,
