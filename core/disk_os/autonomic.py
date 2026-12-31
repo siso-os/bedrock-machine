@@ -9,8 +9,9 @@ zero external runtime dependencies:
    ``.pnpm-store`` directories and orphaned ``PostgreSQL.*`` regular shm files
    in ``/dev/shm`` and ``/tmp`` (verifying zero live
    ``/proc/*/fd|cwd|maps|cmdline`` references, no live ``postmaster.pid`` with
-   ``EPERM`` treated as alive, no live ``postgres`` PID for ``PostgreSQL.*``,
-   and strict no-symlink traversal).
+   ``EPERM`` treated as alive, per-segment ``/proc/*/maps|fd`` verification
+   for ``PostgreSQL.*`` with fail-closed fallback when ``/proc`` maps are
+   unavailable/unreadable, and strict no-symlink traversal).
 2. OOMd / kernel OOM service-kill sensor parsing ``journalctl`` / ``dmesg``
    lines with service name, timestamp, and memory peak so kills are never
    silent.
@@ -144,10 +145,15 @@ _HUMAN_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGT]?)(i?B?)?\s*$", re.IG
 class AutonomicThresholds:
     swap_warn_pct: float = 40.0
     swap_crit_pct: float = 70.0
+    swap_healthy_ram_pct: float = 25.0
+    swap_healthy_warn_pct: float = 75.0
+    swap_healthy_crit_pct: float = 90.0
     mem_avail_warn_pct: float = 15.0
     mem_avail_crit_pct: float = 8.0
     shm_warn_mib: float = 512.0
     shm_crit_mib: float = 4096.0
+    tmp_warn_pct: float = 45.0
+    tmp_crit_pct: float = 80.0
     reap_max_age_sec: int = 1800
     reap_crit_max_age_sec: int = 600
     disk_root_min_free_gib: float = 5.0
@@ -170,6 +176,8 @@ class MemFacts:
     tmp_used_bytes: int = 0
     tmp_total_bytes: int = 0
     source: str = "injected"
+    swap_is_zram: bool = False
+    tmp_is_tmpfs: bool = False
 
     @property
     def mem_available_pct(self) -> float:
@@ -197,6 +205,12 @@ class MemFacts:
     def tmp_used_mib(self) -> float:
         return round(self.tmp_used_bytes / MIB, 2)
 
+    @property
+    def tmp_used_pct(self) -> float:
+        if self.tmp_total_bytes <= 0:
+            return 0.0
+        return round((self.tmp_used_bytes / self.tmp_total_bytes) * 100.0, 2)
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "source": self.source,
@@ -207,12 +221,15 @@ class MemFacts:
             "swap_free_bytes": self.swap_free_bytes,
             "swap_used_bytes": self.swap_used_bytes,
             "swap_used_pct": self.swap_used_pct,
+            "swap_is_zram": self.swap_is_zram,
             "shm_used_bytes": self.shm_used_bytes,
             "shm_total_bytes": self.shm_total_bytes,
             "shm_used_mib": self.shm_used_mib,
             "tmp_used_bytes": self.tmp_used_bytes,
             "tmp_total_bytes": self.tmp_total_bytes,
             "tmp_used_mib": self.tmp_used_mib,
+            "tmp_used_pct": self.tmp_used_pct,
+            "tmp_is_tmpfs": self.tmp_is_tmpfs,
         }
 
 
@@ -403,9 +420,56 @@ def _collect_macos_mem_facts(
     )
 
 
+def _detect_zram_swap(proc_swaps_path: Union[str, Path] = "/proc/swaps") -> bool:
+    """Return True if active Linux swap devices are exclusively zram."""
+    p = Path(proc_swaps_path)
+    if not p.is_file():
+        return False
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    devices = [parts[0] for ln in lines[1:] if (parts := ln.split())]
+    return bool(devices) and all("zram" in dev.lower() for dev in devices)
+
+
+def _path_is_tmpfs(
+    path: Union[str, Path],
+    proc_mounts_path: Union[str, Path] = "/proc/mounts",
+) -> bool:
+    """Return True if ``path`` resides on a ``tmpfs`` mount per ``/proc/mounts``."""
+    mounts_p = Path(proc_mounts_path)
+    if not mounts_p.is_file():
+        return False
+    try:
+        target = os.path.realpath(path)
+        lines = mounts_p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    best_mount = ""
+    best_fstype = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mountpoint = parts[1].replace("\\040", " ")
+        fstype = parts[2]
+        if mountpoint == "/":
+            matched = target.startswith("/")
+        else:
+            norm_mp = mountpoint.rstrip("/")
+            matched = target == norm_mp or target.startswith(norm_mp + "/")
+        if matched and len(mountpoint) > len(best_mount):
+            best_mount = mountpoint
+            best_fstype = fstype
+    return best_fstype == "tmpfs"
+
+
 def collect_mem_facts(
     *,
     proc_meminfo_path: Union[str, Path] = "/proc/meminfo",
+    proc_swaps_path: Optional[Union[str, Path]] = None,
+    proc_mounts_path: Optional[Union[str, Path]] = None,
     shm_path: Union[str, Path] = "/dev/shm",
     tmp_path: Union[str, Path] = "/tmp",
 ) -> Tuple[Optional[MemFacts], Optional[str]]:
@@ -427,6 +491,11 @@ def collect_mem_facts(
         swap_free = parsed.get("SwapFree", 0)
         shm_used, shm_total = _statvfs_used_total(shm_path)
         tmp_used, tmp_total = _statvfs_used_total(tmp_path)
+        use_default_proc = str(proc_meminfo_path) == "/proc/meminfo"
+        eff_swaps = proc_swaps_path if proc_swaps_path is not None else ("/proc/swaps" if use_default_proc else None)
+        eff_mounts = proc_mounts_path if proc_mounts_path is not None else ("/proc/mounts" if use_default_proc else None)
+        swap_is_zram = _detect_zram_swap(eff_swaps) if eff_swaps is not None else False
+        tmp_is_tmpfs = _path_is_tmpfs(tmp_path, eff_mounts) if eff_mounts is not None else False
         return (
             MemFacts(
                 mem_total_bytes=mem_total,
@@ -438,6 +507,8 @@ def collect_mem_facts(
                 tmp_used_bytes=tmp_used,
                 tmp_total_bytes=tmp_total,
                 source=str(meminfo_p),
+                swap_is_zram=swap_is_zram,
+                tmp_is_tmpfs=tmp_is_tmpfs,
             ),
             None,
         )
@@ -456,6 +527,7 @@ def evaluate_ram_swap_tmpfs(
     thresholds: AutonomicThresholds = AutonomicThresholds(),
     *,
     collect_error: Optional[str] = None,
+    active_oom_kills: bool = False,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Evaluate RAM, swap, and tmpfs pressure against thresholds.
 
@@ -520,9 +592,22 @@ def evaluate_ram_swap_tmpfs(
             )
         )
 
-    # Swap check
+    # Swap check: when RAM headroom is healthy (>= swap_healthy_ram_pct) and
+    # there are no active OOM kills, moderate swap (e.g. cold zram pages) is
+    # normal and only warns/escalates at the higher healthy-RAM thresholds.
     if mem_facts.swap_total_bytes > 0:
-        if mem_facts.swap_used_pct >= thresholds.swap_crit_pct:
+        ram_healthy_for_swap = (
+            mem_facts.mem_available_pct >= thresholds.swap_healthy_ram_pct
+            and not active_oom_kills
+        )
+        if ram_healthy_for_swap:
+            eff_swap_warn_pct = max(thresholds.swap_warn_pct, thresholds.swap_healthy_warn_pct)
+            eff_swap_crit_pct = max(thresholds.swap_crit_pct, thresholds.swap_healthy_crit_pct)
+        else:
+            eff_swap_warn_pct = thresholds.swap_warn_pct
+            eff_swap_crit_pct = thresholds.swap_crit_pct
+
+        if mem_facts.swap_used_pct >= eff_swap_crit_pct:
             pressure = "critical"
             findings.append(
                 _finding(
@@ -532,17 +617,23 @@ def evaluate_ram_swap_tmpfs(
                     subject="swap",
                     message=(
                         f"Swap spiral critical: {mem_facts.swap_used_pct:.2f}% used "
-                        f"(>= {thresholds.swap_crit_pct:.1f}% critical threshold)."
+                        f"(>= {eff_swap_crit_pct:.1f}% critical threshold; "
+                        f"RAM avail {mem_facts.mem_available_pct:.1f}%)."
                     ),
                     actionable_fix="Stop leaking workloads, reap dead tmpfs dirs, and inspect top swap consumers.",
                     detail={
                         "swap_used_pct": mem_facts.swap_used_pct,
                         "swap_used_mib": round(mem_facts.swap_used_bytes / MIB, 1),
                         "swap_total_mib": round(mem_facts.swap_total_bytes / MIB, 1),
+                        "mem_available_pct": mem_facts.mem_available_pct,
+                        "effective_threshold_pct": eff_swap_crit_pct,
+                        "healthy_ram_relaxed": ram_healthy_for_swap,
+                        "active_oom_kills": active_oom_kills,
+                        "swap_is_zram": mem_facts.swap_is_zram,
                     },
                 )
             )
-        elif mem_facts.swap_used_pct >= thresholds.swap_warn_pct:
+        elif mem_facts.swap_used_pct >= eff_swap_warn_pct:
             if pressure == "normal":
                 pressure = "warn"
             findings.append(
@@ -553,13 +644,19 @@ def evaluate_ram_swap_tmpfs(
                     subject="swap",
                     message=(
                         f"Swap pressure elevated: {mem_facts.swap_used_pct:.2f}% used "
-                        f"(>= {thresholds.swap_warn_pct:.1f}% warn threshold)."
+                        f"(>= {eff_swap_warn_pct:.1f}% warn threshold; "
+                        f"RAM avail {mem_facts.mem_available_pct:.1f}%)."
                     ),
                     actionable_fix="Run siso-autonomic --live --heal to reclaim dead tmpfs memory and check heavy workers.",
                     detail={
                         "swap_used_pct": mem_facts.swap_used_pct,
                         "swap_used_mib": round(mem_facts.swap_used_bytes / MIB, 1),
                         "swap_total_mib": round(mem_facts.swap_total_bytes / MIB, 1),
+                        "mem_available_pct": mem_facts.mem_available_pct,
+                        "effective_threshold_pct": eff_swap_warn_pct,
+                        "healthy_ram_relaxed": ram_healthy_for_swap,
+                        "active_oom_kills": active_oom_kills,
+                        "swap_is_zram": mem_facts.swap_is_zram,
                     },
                 )
             )
@@ -598,6 +695,48 @@ def evaluate_ram_swap_tmpfs(
                 detail={"shm_used_mib": mem_facts.shm_used_mib, "shm_used_bytes": mem_facts.shm_used_bytes},
             )
         )
+
+    # /tmp tmpfs check (only when /tmp is backed by tmpfs)
+    if mem_facts.tmp_is_tmpfs and mem_facts.tmp_total_bytes > 0:
+        tmp_detail = {
+            "tmp_used_pct": mem_facts.tmp_used_pct,
+            "tmp_used_mib": mem_facts.tmp_used_mib,
+            "tmp_total_mib": round(mem_facts.tmp_total_bytes / MIB, 1),
+            "tmp_used_bytes": mem_facts.tmp_used_bytes,
+        }
+        if mem_facts.tmp_used_pct >= thresholds.tmp_crit_pct:
+            pressure = "critical"
+            findings.append(
+                _finding(
+                    code="tmp_tmpfs_usage_critical",
+                    sensor="ram_swap_tmpfs",
+                    severity="critical",
+                    subject="/tmp",
+                    message=(
+                        f"/tmp tmpfs critically full: {mem_facts.tmp_used_pct:.2f}% used "
+                        f"({mem_facts.tmp_used_mib:.1f} MiB, >= {thresholds.tmp_crit_pct:.1f}% critical threshold)."
+                    ),
+                    actionable_fix="Run siso-autonomic --live --heal to reap dead ephemeral directories in /tmp and inspect large /tmp files.",
+                    detail=tmp_detail,
+                )
+            )
+        elif mem_facts.tmp_used_pct >= thresholds.tmp_warn_pct:
+            if pressure == "normal":
+                pressure = "warn"
+            findings.append(
+                _finding(
+                    code="tmp_tmpfs_usage_high",
+                    sensor="ram_swap_tmpfs",
+                    severity="degraded",
+                    subject="/tmp",
+                    message=(
+                        f"/tmp tmpfs pressure elevated: {mem_facts.tmp_used_pct:.2f}% used "
+                        f"({mem_facts.tmp_used_mib:.1f} MiB, >= {thresholds.tmp_warn_pct:.1f}% warn threshold)."
+                    ),
+                    actionable_fix="Run siso-autonomic --live --heal to reap orphaned ephemeral directories in /tmp.",
+                    detail=tmp_detail,
+                )
+            )
 
     return findings, pressure
 
@@ -703,8 +842,21 @@ def collect_proc_references(
     return refs, None
 
 
-def _detect_live_postgres(proc_root: Union[str, Path] = "/proc") -> Tuple[bool, Optional[Dict[str, Any]]]:
-    """Fail-closed check for any live ``postgres``/``postmaster`` process in ``proc_root``."""
+def _inspect_live_postgres_for_shm(
+    proc_root: Union[str, Path] = "/proc",
+    *,
+    target_uid: Optional[int] = None,
+    target_mode: Optional[int] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Fail-closed inspectability check for live ``postgres``/``postmaster`` PIDs.
+
+    Returns ``(block_reap, detail)``. When a live ``postgres`` PID has a readable
+    ``/proc/<pid>/maps`` file, per-segment reference matching in ``refs`` already
+    protects its mapped ``PostgreSQL.*`` segments so unrelated orphaned segments
+    can be reaped safely. When ``/proc`` or a live ``postgres`` PID's ``maps`` is
+    unavailable or unreadable (for a PID that could access the segment), falls
+    back conservatively to blocking reaping.
+    """
     root = Path(proc_root)
     if not root.is_dir():
         return True, {"reason": "proc_unavailable_fail_closed", "proc_root": str(root)}
@@ -717,36 +869,71 @@ def _detect_live_postgres(proc_root: Union[str, Path] = "/proc") -> Tuple[bool, 
         if not entry.name.isdigit() or entry.name == self_pid:
             continue
         pid_dir = Path(entry.path)
+        pid = int(entry.name)
+        is_pg = False
+        pg_ident: Dict[str, Any] = {"pid": pid}
+
         comm_file = pid_dir / "comm"
         try:
             comm = comm_file.read_text(encoding="utf-8", errors="replace").strip().lower()
             if comm in ("postgres", "postmaster") or comm.startswith("postgres"):
-                return True, {"reason": "live_postgres_pid", "pid": int(entry.name), "comm": comm}
+                is_pg = True
+                pg_ident["comm"] = comm
         except FileNotFoundError:
-            continue
+            pass
         except PermissionError as exc:
-            return True, {"reason": "comm_permission_denied", "pid": int(entry.name), "error": str(exc)}
+            return True, {"reason": "comm_permission_denied", "pid": pid, "error": str(exc)}
         except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ESRCH):
-                continue
-            return True, {"reason": "comm_read_error", "pid": int(entry.name), "error": str(exc)}
+            if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                return True, {"reason": "comm_read_error", "pid": pid, "error": str(exc)}
 
-        cmdline_file = pid_dir / "cmdline"
-        try:
-            raw_cmd = cmdline_file.read_bytes()
-            if raw_cmd:
-                argv0 = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip().lower()
-                base = os.path.basename(argv0)
-                if base in ("postgres", "postmaster") or base.startswith("postgres:"):
-                    return True, {"reason": "live_postgres_pid", "pid": int(entry.name), "argv0": argv0[:120]}
-        except FileNotFoundError:
+        if not is_pg:
+            cmdline_file = pid_dir / "cmdline"
+            try:
+                raw_cmd = cmdline_file.read_bytes()
+                if raw_cmd:
+                    argv0 = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip().lower()
+                    base = os.path.basename(argv0)
+                    if base in ("postgres", "postmaster") or base.startswith("postgres:"):
+                        is_pg = True
+                        pg_ident["argv0"] = argv0[:120]
+            except FileNotFoundError:
+                continue
+            except PermissionError as exc:
+                return True, {"reason": "cmdline_permission_denied", "pid": pid, "error": str(exc)}
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                continue
+
+        if not is_pg:
             continue
+
+        # Live postgres PID exists: confirm /proc/<pid>/maps is readable so
+        # per-segment mapping inspection is complete and trustworthy.
+        maps_file = pid_dir / "maps"
+        try:
+            with open(maps_file, "r", encoding="utf-8", errors="replace") as fh:
+                fh.read(1)
+            continue
+        except FileNotFoundError:
+            if not pid_dir.is_dir():
+                continue
+            return True, {"reason": "live_postgres_pid", **pg_ident}
         except PermissionError as exc:
-            return True, {"reason": "cmdline_permission_denied", "pid": int(entry.name), "error": str(exc)}
+            if target_uid is not None and target_mode is not None and (target_mode & 0o077) == 0:
+                try:
+                    pg_uid = os.stat(pid_dir).st_uid
+                    if pg_uid != 0 and pg_uid != target_uid:
+                        continue
+                except OSError:
+                    pass
+            return True, {"reason": "live_postgres_maps_unreadable", **pg_ident, "error": str(exc)}
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 continue
-            continue
+            return True, {"reason": "live_postgres_maps_unreadable", **pg_ident, "error": str(exc)}
+
     return False, None
 
 
@@ -862,7 +1049,8 @@ def reap_dead_ephemeral_dirs(
     - is newer than ``max_age_sec`` (``.pnpm-store`` is always strictly >= 1800s / 30m),
     - belongs to another UID when running non-root,
     - contains a live, unreadable, or symlinked ``postmaster.pid`` (``EPERM`` treated as alive),
-    - is a ``PostgreSQL.*`` file while any live ``postgres``/``postmaster`` PID exists,
+    - is a ``PostgreSQL.*`` file mapped/open by any live PID, or when any live
+      ``postgres``/``postmaster`` PID's ``/proc/<pid>/maps`` is unavailable/unreadable (fail-closed),
     - has any live ``/proc/*/fd``, ``/proc/*/cwd``, ``/proc/*/maps``, or ``/proc/*/cmdline`` reference,
     - or when ``proc_root`` is unavailable/unreadable (fail-closed).
     """
@@ -886,7 +1074,7 @@ def reap_dead_ephemeral_dirs(
         }
 
     my_euid = os.geteuid() if hasattr(os, "geteuid") else 0
-    pg_live_cache: Optional[Tuple[bool, Optional[Dict[str, Any]]]] = None
+    pg_inspect_cache: Dict[Tuple[int, bool], Tuple[bool, Optional[Dict[str, Any]]]] = {}
 
     for root_raw in roots:
         root_str = str(root_raw)
@@ -952,12 +1140,24 @@ def reap_dead_ephemeral_dirs(
                 )
                 continue
 
-            # 4. Live postgres PID / postmaster.pid guard
+            # 4. Live /proc/*/fd|cwd|maps|cmdline guard (per-segment for PostgreSQL.*)
+            real_path = os.path.realpath(cand_path)
+            ref_hit = _find_live_proc_reference(str(cand_path), real_path, refs)
+            if ref_hit is not None:
+                skipped.append({"path": str(cand_path), "reason": "live_proc_reference", "detail": ref_hit})
+                continue
+
+            # 5. Live postgres inspectability / postmaster.pid guard
             if is_pg_shm_file:
-                if pg_live_cache is None:
-                    pg_live_cache = _detect_live_postgres(proc_root)
-                pg_live, pg_detail = pg_live_cache
-                if pg_live:
+                cache_key = (st.st_uid, (st.st_mode & 0o077) == 0)
+                if cache_key not in pg_inspect_cache:
+                    pg_inspect_cache[cache_key] = _inspect_live_postgres_for_shm(
+                        proc_root,
+                        target_uid=st.st_uid,
+                        target_mode=st.st_mode,
+                    )
+                pg_block, pg_detail = pg_inspect_cache[cache_key]
+                if pg_block:
                     skipped.append(
                         {
                             "path": str(cand_path),
@@ -971,13 +1171,6 @@ def reap_dead_ephemeral_dirs(
                 if pm_live:
                     skipped.append({"path": str(cand_path), "reason": (pm_detail or {}).get("reason", "live_postmaster_pid"), "detail": pm_detail})
                     continue
-
-            # 5. Live /proc/*/fd|cwd|maps|cmdline guard
-            real_path = os.path.realpath(cand_path)
-            ref_hit = _find_live_proc_reference(str(cand_path), real_path, refs)
-            if ref_hit is not None:
-                skipped.append({"path": str(cand_path), "reason": "live_proc_reference", "detail": ref_hit})
-                continue
 
             action_name = "reap_ephemeral_file" if is_pg_shm_file else "reap_ephemeral_dir"
 
@@ -1013,8 +1206,32 @@ def reap_dead_ephemeral_dirs(
                 continue
 
             if is_pg_shm_file:
-                pg_live_now, pg_detail_now = _detect_live_postgres(proc_root)
-                if pg_live_now:
+                refs_now, proc_err_now = collect_proc_references(proc_root)
+                if refs_now is None:
+                    skipped.append(
+                        {
+                            "path": str(cand_path),
+                            "reason": "proc_unavailable_fail_closed",
+                            "detail": proc_err_now,
+                        }
+                    )
+                    continue
+                ref_hit_now = _find_live_proc_reference(str(cand_path), real_path, refs_now)
+                if ref_hit_now is not None:
+                    skipped.append(
+                        {
+                            "path": str(cand_path),
+                            "reason": "live_proc_reference",
+                            "detail": ref_hit_now,
+                        }
+                    )
+                    continue
+                pg_block_now, pg_detail_now = _inspect_live_postgres_for_shm(
+                    proc_root,
+                    target_uid=st_again.st_uid,
+                    target_mode=st_again.st_mode,
+                )
+                if pg_block_now:
                     skipped.append(
                         {
                             "path": str(cand_path),
@@ -1914,9 +2131,14 @@ def _build_summary(
 
     if status == STATUS_GREEN:
         if mem_facts is not None:
+            tmp_note = (
+                f", /tmp tmpfs {mem_facts.tmp_used_pct:.1f}% used"
+                if mem_facts.tmp_is_tmpfs and mem_facts.tmp_total_bytes > 0
+                else ""
+            )
             return (
                 f"GREEN on {host}: RAM {mem_facts.mem_available_pct:.1f}% avail, "
-                f"swap {mem_facts.swap_used_pct:.1f}% used, shm {mem_facts.shm_used_mib:.1f} MiB, "
+                f"swap {mem_facts.swap_used_pct:.1f}% used, shm {mem_facts.shm_used_mib:.1f} MiB{tmp_note}, "
                 f"0 OOM kills, hygiene OK."
             )
         return f"GREEN on {host}: all autonomic sensors healthy."
@@ -1979,6 +2201,20 @@ def run_autonomic_cycle(
     # Load prior hysteresis counter
     prior_unhealed, state_finding = _load_prior_state(state_path)
 
+    # --- Sensor 2: OOMd / Service-Kill Sensor (collected first so Sensor 1
+    # knows whether active OOM kills disable healthy-RAM swap relaxation) ---
+    oom_source = "injected"
+    oom_err: Optional[str] = None
+    if oom_log_lines is None:
+        live_oom_lines, oom_source, oom_err = collect_oom_log_lines(
+            lookback_seconds=thresholds.oom_lookback_seconds
+        )
+        oom_events = parse_oom_events(live_oom_lines, critical_services=critical_services)
+    else:
+        oom_events = parse_oom_events(oom_log_lines, critical_services=critical_services)
+    oom_findings = evaluate_oom_events(oom_events, collect_error=oom_err)
+    has_active_oom_kills = bool(oom_events)
+
     # --- Sensor 1: RAM, Swap & tmpfs ---
     mem_err: Optional[str] = None
     if mem_facts is None:
@@ -1986,7 +2222,12 @@ def run_autonomic_cycle(
             mem_facts, mem_err = mem_collector()
         else:
             mem_facts, mem_err = collect_mem_facts()
-    ram_findings, pressure_level = evaluate_ram_swap_tmpfs(mem_facts, thresholds, collect_error=mem_err)
+    ram_findings, pressure_level = evaluate_ram_swap_tmpfs(
+        mem_facts,
+        thresholds,
+        collect_error=mem_err,
+        active_oom_kills=has_active_oom_kills,
+    )
 
     # --- Safe Auto-Reaper (runs on --heal; dry_run previews without deleting) ---
     actions_taken: List[Dict[str, Any]] = []
@@ -2056,20 +2297,15 @@ def run_autonomic_cycle(
                     tmp_used_bytes=max(0, mem_facts.tmp_used_bytes - tmp_reclaimed),
                     tmp_total_bytes=mem_facts.tmp_total_bytes,
                     source=mem_facts.source,
+                    swap_is_zram=mem_facts.swap_is_zram,
+                    tmp_is_tmpfs=mem_facts.tmp_is_tmpfs,
                 )
-            ram_findings, pressure_level = evaluate_ram_swap_tmpfs(mem_facts, thresholds, collect_error=mem_err)
-
-    # --- Sensor 2: OOMd / Service-Kill Sensor ---
-    oom_source = "injected"
-    oom_err: Optional[str] = None
-    if oom_log_lines is None:
-        live_oom_lines, oom_source, oom_err = collect_oom_log_lines(
-            lookback_seconds=thresholds.oom_lookback_seconds
-        )
-        oom_events = parse_oom_events(live_oom_lines, critical_services=critical_services)
-    else:
-        oom_events = parse_oom_events(oom_log_lines, critical_services=critical_services)
-    oom_findings = evaluate_oom_events(oom_events, collect_error=oom_err)
+            ram_findings, pressure_level = evaluate_ram_swap_tmpfs(
+                mem_facts,
+                thresholds,
+                collect_error=mem_err,
+                active_oom_kills=has_active_oom_kills,
+            )
 
     # --- Sensor 3: Host Hygiene & Config Invariants ---
     disk_err: Optional[str] = None
@@ -2268,9 +2504,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--swap-warn-pct", type=float, default=AutonomicThresholds.swap_warn_pct)
     p.add_argument("--swap-crit-pct", type=float, default=AutonomicThresholds.swap_crit_pct)
+    p.add_argument("--swap-healthy-ram-pct", type=float, default=AutonomicThresholds.swap_healthy_ram_pct)
+    p.add_argument("--swap-healthy-warn-pct", type=float, default=AutonomicThresholds.swap_healthy_warn_pct)
+    p.add_argument("--swap-healthy-crit-pct", type=float, default=AutonomicThresholds.swap_healthy_crit_pct)
     p.add_argument("--mem-warn-pct", type=float, default=AutonomicThresholds.mem_avail_warn_pct)
     p.add_argument("--mem-crit-pct", type=float, default=AutonomicThresholds.mem_avail_crit_pct)
     p.add_argument("--shm-warn-mib", type=float, default=AutonomicThresholds.shm_warn_mib)
+    p.add_argument("--tmp-warn-pct", type=float, default=AutonomicThresholds.tmp_warn_pct)
+    p.add_argument("--tmp-crit-pct", type=float, default=AutonomicThresholds.tmp_crit_pct)
     p.add_argument("--max-age-sec", type=int, default=AutonomicThresholds.reap_max_age_sec)
     p.add_argument("--crit-max-age-sec", type=int, default=AutonomicThresholds.reap_crit_max_age_sec)
     p.add_argument("--disk-min-free-gib", type=float, default=AutonomicThresholds.disk_root_min_free_gib)
@@ -2292,9 +2533,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     thresholds = AutonomicThresholds(
         swap_warn_pct=args.swap_warn_pct,
         swap_crit_pct=args.swap_crit_pct,
+        swap_healthy_ram_pct=args.swap_healthy_ram_pct,
+        swap_healthy_warn_pct=args.swap_healthy_warn_pct,
+        swap_healthy_crit_pct=args.swap_healthy_crit_pct,
         mem_avail_warn_pct=args.mem_warn_pct,
         mem_avail_crit_pct=args.mem_crit_pct,
         shm_warn_mib=args.shm_warn_mib,
+        tmp_warn_pct=args.tmp_warn_pct,
+        tmp_crit_pct=args.tmp_crit_pct,
         reap_max_age_sec=args.max_age_sec,
         reap_crit_max_age_sec=args.crit_max_age_sec,
         disk_root_min_free_gib=args.disk_min_free_gib,
