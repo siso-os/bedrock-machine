@@ -749,10 +749,20 @@ def sweep_scratch(
             done: list[dict[str, Any]] = []
             for c in cands:
                 if apply:
+                    parent_dir = os.path.dirname(c["path"])
+                    try:
+                        pst = os.lstat(parent_dir)
+                    except OSError:
+                        pst = None
                     try:
                         safe_rmdir_beneath(real, c["rel"], c["dev"], c["ino"])
                     except (OSError, FsOpError):
                         continue
+                    if pst is not None:
+                        try:
+                            os.utime(parent_dir, ns=(pst.st_atime_ns, pst.st_mtime_ns))
+                        except OSError:
+                            pass
                 done.append({"rel": c["rel"], "kind": c["kind"], "bytes": c["bytes"]})
                 shed_bytes += c["bytes"]
             if apply and done:
@@ -959,8 +969,29 @@ def _move_across_btrfs_subvol(parent: str, real: str, archive_root: str, dest: s
         os.unlink(real)
 
 
+def _archive_root_for_scratch_root(parent: str, policy: Policy) -> tuple[str | None, str]:
+    """Resolve `(house, archive_root)` for a declared scratch root.
+
+    Workspace scratch roots (`<house>/_data/scratch`) archive into `<house>/_data/archive`.
+    Non-workspace declared scratch roots (e.g. `~/.tool/scratch`) archive into a tenant-local sibling
+    `archive` directory under the same container, or a declared `policy.archive_roots` entry sharing
+    that container, preserving INV-06 house isolation.
+    """
+    house = house_for_path(parent)
+    if house is not None:
+        return house, os.path.join(house, "_data", "archive")
+    container = os.path.dirname(parent)
+    if not container or container == parent or container == os.sep:
+        raise SafetyRefusal(f"no house owns scratch root {parent}", 2)
+    for root in policy.archive_roots:
+        real_ar = os.path.realpath(root)
+        if os.path.dirname(real_ar) == container and real_ar != parent:
+            return None, real_ar
+    return None, os.path.join(container, "archive")
+
+
 def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = True) -> dict[str, Any]:
-    """`siso-disk scratch adopt <path> --archive`: move one entry into `<house>/_data/archive/YYYY-MM-DD-<slug>/`."""
+    """`siso-disk scratch adopt <path> --archive`: move one entry into `<archive_root>/YYYY-MM-DD-<slug>/`."""
     if not archive:
         raise SafetyRefusal("only `--archive` adoption is supported", 2)
     real = os.path.realpath(path)
@@ -974,12 +1005,11 @@ def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = 
         raise LeaseError(f"active lease holds {real}", 3)
     if any(lp == real or lp.startswith(real + os.sep) for lp in discover_live_proc_paths()):
         raise LeaseError(f"live process holds {real}", 3)
-    house = house_for_path(parent)
-    if house is None:
-        raise SafetyRefusal(f"no house owns scratch root {parent}", 2)
+    house, archive_root = _archive_root_for_scratch_root(parent, policy)
+    if os.path.islink(archive_root):
+        raise SafetyRefusal(f"archive root is a symlink: {archive_root}", 2)
     move_guard.require(real)
     st = os.lstat(real)
-    archive_root = os.path.join(house, "_data", "archive")
     os.makedirs(archive_root, mode=0o755, exist_ok=True)
     archive_st = os.lstat(archive_root)
     same_dev = archive_st.st_dev == st.st_dev
@@ -997,7 +1027,8 @@ def adopt_scratch(path: str, policy: Policy, store: LeaseStore, archive: bool = 
         move_proof = {"check": "btrfs-subvol-reflink-move", "src_dev": st.st_dev, "dst_dev": archive_st.st_dev, "ino": st.st_ino}
     rcpt = store.record_receipt(
         tenant=house_label(house), action="ADOPT_SCRATCH_ARCHIVE", level="L3", path=real,
-        dest_kind="house-archive", dest_ref=dest, restore_cmd=f"mv {dest} {real}",
+        dest_kind="house-archive" if house is not None else "local-archive",
+        dest_ref=dest, restore_cmd=f"mv {dest} {real}",
         proofs=[{"check": "declared-scratch-root"}, {"check": "no-lease-no-live-process"}, move_proof],
     )
     return {"path": real, "archived_to": dest, "receipt_id": rcpt["receipt_id"]}
