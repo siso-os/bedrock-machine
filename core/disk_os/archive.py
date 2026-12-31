@@ -223,7 +223,7 @@ def archive_git_ref(
         if gl.returncode != 0:
             raise ArchiveError(f"gitleaks failed ({gl.returncode})", 4)
 
-    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", slug or os.path.basename(real_repo)).strip("-") or "lane"
+    safe_slug = _safe_ref_slug(slug or os.path.basename(real_repo))
     date_str = time.strftime("%Y-%m-%d", time.gmtime())
     archive_ref = f"refs/archive/{date_str}-{safe_slug}"
 
@@ -252,7 +252,12 @@ def archive_git_ref(
         ]
     )
     if push.returncode != 0:
-        raise ArchiveError("expected-absent archive push failed", 4)
+        detail = re.sub(r"https?://[^/\s]*@", "https://<redacted>@", (push.stderr or "").strip())
+        detail = " ".join(detail.splitlines())[:160]
+        raise ArchiveError(
+            f"expected-absent archive push failed: {detail}" if detail else "expected-absent archive push failed",
+            4,
+        )
 
     # Independent verification: fresh empty temp repo fetch + exact OID readback!
     with tempfile.TemporaryDirectory(prefix="siso-disk-verify-") as tmp:
@@ -288,6 +293,15 @@ def archive_git_ref(
         "remote_url": remote_url,
         "delta_bytes": total_delta,
     }
+
+
+def _safe_ref_slug(raw: str) -> str:
+    """Produce a single git-check-ref-format-safe path component (no leading/trailing dots, `..`, or `.lock`)."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", raw)
+    s = re.sub(r"\.{2,}", "-", s).strip(".-")
+    while s.endswith(".lock"):
+        s = s[:-5].rstrip(".-")
+    return s or "lane"
 
 
 def _typed_tree_manifest(root: str) -> dict[str, tuple[str, str]]:
@@ -484,6 +498,10 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
         git(tmp, "init", "-q")
         git(tmp, "remote", "add", "origin", to or url)
         (tmp / ".git/objects/info/alternates").write_text(objects + "\n")
+        shallow = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "shallow"))
+        is_shallow = shallow.is_file() and shallow.stat().st_size > 0
+        if is_shallow:
+            shutil.copyfile(shallow, tmp / ".git/shallow")
         env = {"GIT_INDEX_FILE": str(tmp / "snapshot.index"), "GIT_WORK_TREE": str(repo),
                "GIT_DIR": str(tmp / ".git"), "GIT_LITERAL_PATHSPECS": "1",
                "GIT_AUTHOR_NAME": "Disk OS", "GIT_AUTHOR_EMAIL": "local@invalid",
@@ -501,7 +519,12 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
         for name in filter(None, changed.split("\0")):
             if _is_sensitive_ignored(name) or policy.classify(str(repo / name))[0] == "L0":
                 raise ArchiveError("sensitive tracked change")
-        commit = git(repo, "commit-tree", tree, "-p", head, "-m", "Preserved working tree", env=env)
+        # A shallow clone lacks ancestors past its graft, so a separate saves repo rejects parent links.
+        # Record a self-contained root snapshot for shallow->to while preserving `-p head` on full repos.
+        if is_shallow and to:
+            commit = git(repo, "commit-tree", tree, "-m", f"Preserved working tree (shallow base {head})", env=env)
+        else:
+            commit = git(repo, "commit-tree", tree, "-p", head, "-m", "Preserved working tree", env=env)
         return {"tree": tree, **archive_git_ref(str(tmp), store, tenant, slug=repo.name, policy=policy,
                                                 snapshot=commit, source=str(repo),
                                                 public=url if to else None)}

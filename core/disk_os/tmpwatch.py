@@ -1073,7 +1073,7 @@ def sweep_tmp(
             continue
         base_gates = PRESSURE_GATES_H if (pressure and kind == "tmpfs") else AGE_GATES_H
         gates = {
-            c: (base_gates[c] if (kind in ("tmpfs", "os_tmp") or c == "ephemeral_harness") else PERSISTENT_GATE_H)
+            c: (base_gates[c] if (emptied or c == "ephemeral_harness") else PERSISTENT_GATE_H)
             for c in AGE_GATES_H
         }
         if short:

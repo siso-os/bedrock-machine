@@ -84,8 +84,30 @@ def _write(store: LeaseStore, saved: dict[str, dict[str, Any]]) -> None:
     os.replace(f"{path}.new", path)
 
 
+def _broken_gitfile(copy: str) -> str | None:
+    """Return the missing gitdir target when `.git` is a dangling gitfile, else None."""
+    dot_git = os.path.join(copy, ".git")
+    if not os.path.isfile(dot_git):
+        return None
+    try:
+        with open(dot_git, encoding="utf-8", errors="ignore") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return None
+    if not line.startswith("gitdir:"):
+        return None
+    target = line[7:].strip()
+    if not target:
+        return "empty"
+    resolved = target if os.path.isabs(target) else os.path.normpath(os.path.join(copy, target))
+    return target if not os.path.isdir(resolved) else None
+
+
 def look(copy: str) -> dict[str, Any]:
     """What is unsaved here, without reading a file's content: names, sizes and times decide if it changed."""
+    broken = _broken_gitfile(copy)
+    if broken is not None:
+        raise NotSaved(f"broken-gitfile:{broken[:140]}")
     head = _git(copy, "rev-parse", "HEAD").strip()
     rows = list(filter(None, _git(copy, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames").split("\0")))
     shape, newest = hashlib.sha256(head.encode()), 0.0
