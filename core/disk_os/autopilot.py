@@ -26,7 +26,7 @@ from disk_os.archive import ArchiveError
 from disk_os.btrfs import detect_engine
 from disk_os.compress import compress_folders
 from disk_os.dedupe import dedupe_policy_groups
-from disk_os.ephemeral import prune_ephemeral_sessions
+from disk_os.ephemeral import hibernate_bulk_roots, prune_ephemeral_sessions
 from disk_os.fs_ops import FsOpError, run_lock, safe_rmdir_beneath
 from disk_os import finished, share, usage
 from disk_os.holders import holders, in_words, nothing_to_free, too_big
@@ -480,9 +480,9 @@ def _cache_entry_is_safe(
             return (False, "sensitive-file", 0, newest_mtime)
         return (True, "ok", st.st_size, newest_mtime)
 
-    # Pre-filter L0 sacred paths that actually live beneath real_entry (avoids per-file realpath syscalls).
-    sacred_inside = [sp for sp in policy.sacred_paths if sp == real_entry or sp.startswith(real_entry + os.sep)]
-    if any(sp == real_entry for sp in sacred_inside):
+    # Pre-filter L0 sacred paths (exact or glob) that match or could match beneath real_entry.
+    sacred_inside = policy.sacred_inside(real_entry)
+    if policy.classify(real_entry)[0] == "L0":
         return (False, "contains-L0", 0, newest_mtime)
 
     total = 0
@@ -517,7 +517,7 @@ def _cache_entry_is_safe(
                 return (False, "nested-mount-or-symlink", 0, newest_mtime)
             if dst.st_dev != root_dev or os.path.ismount(dp):
                 return (False, "nested-mount-or-symlink", 0, newest_mtime)
-            if sacred_inside and any(dp == sp or dp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(dp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
             if dst.st_mtime > newest_mtime:
                 newest_mtime = dst.st_mtime
@@ -538,7 +538,7 @@ def _cache_entry_is_safe(
                 return (False, "unreadable-file", 0, time.time())
             if os.path.islink(fp) and not allow_nested_symlinks:
                 return (False, "nested-symlink-file", 0, newest_mtime)
-            if sacred_inside and any(fp == sp or fp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(fp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
             total += fst.st_size
             if fst.st_mtime > newest_mtime:
@@ -811,8 +811,8 @@ def _versioned_cache_dir_is_safe(
     if real_entry == own_cache or real_entry.startswith(own_cache + os.sep) or own_cache.startswith(real_entry + os.sep):
         return (False, "self-cache-protected", 0)
 
-    sacred_inside = [sp for sp in policy.sacred_paths if sp == real_entry or sp.startswith(real_entry + os.sep)]
-    if any(sp == real_entry for sp in sacred_inside):
+    sacred_inside = policy.sacred_inside(real_entry)
+    if policy.classify(real_entry)[0] == "L0":
         return (False, "contains-L0", 0)
     sacred_dot_names = frozenset(n for n in DEFAULT_SACRED_BASENAMES if n.startswith("."))
 
@@ -849,7 +849,7 @@ def _versioned_cache_dir_is_safe(
                 continue
             if dst.st_dev != root_dev or os.path.ismount(dp):
                 return (False, "nested-mount-or-xdev", 0)
-            if sacred_inside and any(dp == sp or dp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(dp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0)
         for fn in files:
             seen_entries += 1
@@ -862,7 +862,7 @@ def _versioned_cache_dir_is_safe(
                 fst = os.lstat(fp)
             except OSError:
                 return (False, "unreadable-file", 0)
-            if sacred_inside and any(fp == sp or fp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(fp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0)
             total += fst.st_size
     if walk_failed:
@@ -1024,7 +1024,7 @@ def prune_versioned_caches(
             continue
 
         root_prefix = real_root + os.sep
-        root_sacred = [s for s in policy.sacred_paths if s.startswith(root_prefix)]
+        root_sacred = policy.sacred_inside(real_root)
         root_in_primary = any(real_root == p or real_root.startswith(p + os.sep) for p in policy.primary_repo_roots)
         fast_l0_check = not root_sacred and not root_in_primary
 
@@ -1375,8 +1375,8 @@ def _orphan_plugin_dir_is_safe(
         return (False, "recent-activity", 0, newest_mtime)
 
     real_entry = os.path.realpath(entry_path)
-    sacred_inside = [sp for sp in policy.sacred_paths if sp == real_entry or sp.startswith(real_entry + os.sep)]
-    if any(sp == real_entry for sp in sacred_inside):
+    sacred_inside = policy.sacred_inside(real_entry)
+    if policy.classify(real_entry)[0] == "L0":
         return (False, "sacred-L0", 0, newest_mtime)
     sacred_dot = frozenset(n for n in DEFAULT_SACRED_BASENAMES if n.startswith("."))
 
@@ -1408,7 +1408,7 @@ def _orphan_plugin_dir_is_safe(
                 return (False, "unreadable-subdir", 0, newest_mtime)
             if stat_mod.S_ISLNK(dst.st_mode) or dst.st_dev != root_dev or os.path.ismount(dp):
                 return (False, "nested-mount-or-symlink", 0, newest_mtime)
-            if sacred_inside and any(dp == sp or dp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(dp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
             if dst.st_mtime > newest_mtime:
                 newest_mtime = dst.st_mtime
@@ -1435,7 +1435,7 @@ def _orphan_plugin_dir_is_safe(
                 return (False, "nested-special-or-symlink", 0, newest_mtime)
             if fst.st_dev != root_dev:
                 return (False, "nested-mount-or-xdev", 0, newest_mtime)
-            if sacred_inside and any(fp == sp or fp.startswith(sp + os.sep) for sp in sacred_inside):
+            if sacred_inside and any(Policy._matches_sacred(fp, sp) for sp in sacred_inside):
                 return (False, "contains-L0", 0, newest_mtime)
             total += int(getattr(fst, "st_blocks", 0)) * 512 or fst.st_size
             if fst.st_mtime > newest_mtime:
@@ -2221,6 +2221,19 @@ def run_autopilot(
                 policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run,
                 budget_s=eph_cap,
             )
+            if policy.bulk_hibernation_roots and _budget_left():
+                bulk_cap = _rem(10.0 if dry_run else 30.0) if overall_deadline is not None else None
+                bulk_res = hibernate_bulk_roots(
+                    policy, store, min_idle_hours=min_idle_hours, dry_run=dry_run,
+                    budget_s=bulk_cap,
+                )
+                eph_res["reclaimed_bytes"] = int(eph_res.get("reclaimed_bytes", 0)) + int(bulk_res["hibernated_bulk_bytes"])
+                eph_res["hibernated_bulk_count"] = int(eph_res.get("hibernated_bulk_count", 0)) + int(bulk_res["hibernated_bulk_count"])
+                eph_res["hibernated_bulk_bytes"] = int(eph_res.get("hibernated_bulk_bytes", 0)) + int(bulk_res["hibernated_bulk_bytes"])
+                merged_bulk = list(eph_res.get("hibernated_bulk", [])) + list(bulk_res["hibernated_bulk"])
+                eph_res["hibernated_bulk"] = merged_bulk[:50]
+                eph_res["bulk_roots_hibernated_count"] = bulk_res["hibernated_bulk_count"]
+                eph_res["bulk_roots_hibernated_bytes"] = bulk_res["hibernated_bulk_bytes"]
     finish("sessions")
     # v2.9 stages record a phase only when the policy enables them, so older policies keep identical windows.
     scr_res: dict[str, Any] = {"reaped_count": 0, "rescued_count": 0, "held_count": 0, "reclaimed_bytes": 0}

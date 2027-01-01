@@ -72,6 +72,10 @@ class Policy:
     package_stores: tuple[str, ...] = field(default_factory=tuple)
     # Globs matching dirs whose children are single agent sessions (see disk_os/ephemeral.py).
     ephemeral_roots: tuple[str, ...] = field(default_factory=tuple)
+    # Opt-in globs matching persistent scratch roots where ONLY strictly-regenerable bulk dirs
+    # (node_modules/.next/.turbo/.venv/__pycache__/etc.) may be hibernated once idle (never deletes non-bulk files).
+    # Each entry is {"root": expanded_glob, "min_idle_hours": float | None}.
+    bulk_hibernation_roots: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     # Paths or globs matching agent `plugins/` directories containing `installed_plugins.json` + `data/*`.
     plugin_roots: tuple[str, ...] = field(default_factory=tuple)
     rescue_sessions: tuple[str, ...] = field(default_factory=tuple)  # INV-15: globs whose old unsaved sessions are packed
@@ -229,6 +233,34 @@ class Policy:
             if isinstance(eph, list)
             else ()
         )
+        raw_bulk = raw.get("bulk_hibernation_roots")
+        bulk_hib_roots: list[dict[str, Any]] = []
+        if raw_bulk is not None:
+            if not isinstance(raw_bulk, list):
+                raise ValueError("bulk_hibernation_roots must be a list of path/glob strings or {root, min_idle_hours} objects")
+            for item in raw_bulk:
+                if isinstance(item, str):
+                    if not item.strip():
+                        raise ValueError("bulk_hibernation_roots string entries must be non-empty")
+                    bulk_hib_roots.append({"root": _expand(item.strip()), "min_idle_hours": None})
+                elif isinstance(item, dict):
+                    root = item.get("root")
+                    if not isinstance(root, str) or not root.strip():
+                        raise ValueError("bulk_hibernation_roots object entries require a non-empty string 'root'")
+                    entry_idle = item.get("min_idle_hours")
+                    if entry_idle is not None:
+                        if (
+                            isinstance(entry_idle, bool)
+                            or not isinstance(entry_idle, (int, float))
+                            or not math.isfinite(float(entry_idle))
+                            or float(entry_idle) < 0.5
+                            or float(entry_idle) > 24.0 * 3650.0
+                        ):
+                            raise ValueError("bulk_hibernation_roots 'min_idle_hours' must be a number between 0.5 and 87600")
+                        entry_idle = float(entry_idle)
+                    bulk_hib_roots.append({"root": _expand(root.strip()), "min_idle_hours": entry_idle})
+                else:
+                    raise ValueError("bulk_hibernation_roots entries must be strings or objects")
         raw_plugins = raw.get("plugin_roots")
         plugin_roots = (
             tuple(os.path.expanduser(str(g)) for g in raw_plugins if isinstance(g, str) and g.strip())
@@ -498,11 +530,69 @@ class Policy:
             sqlite_limits=tuple(sqlite_limits),
             package_stores=_paths("package_stores"),
             ephemeral_roots=ephemeral,
+            bulk_hibernation_roots=tuple(bulk_hib_roots),
             plugin_roots=plugin_roots,
             rescue_sessions=_strs("rescue_sessions", ()),
             hibernation_dirs=hib_dirs,
             policy_source=chosen,
         )
+
+    @staticmethod
+    def _has_glob(pattern: str) -> bool:
+        return any(ch in pattern for ch in "*?[")
+
+    @classmethod
+    def _matches_sacred(cls, norm: str, sacred: str) -> bool:
+        """True iff `norm` equals or sits inside `sacred` (supports exact prefixes and segment-wise globs)."""
+        pat = _expand(sacred) if cls._has_glob(sacred) or sacred.startswith("~") else sacred
+        if not cls._has_glob(pat):
+            return norm == pat or norm.startswith(pat + os.sep)
+        s_parts = [p for p in pat.split(os.sep) if p]
+        n_parts = [p for p in norm.split(os.sep) if p]
+        if "**" in s_parts:
+            if fnmatch.fnmatchcase(norm, pat):
+                return True
+            cur = os.path.dirname(norm)
+            while cur and cur != os.path.dirname(cur):
+                if fnmatch.fnmatchcase(cur, pat):
+                    return True
+                cur = os.path.dirname(cur)
+            return False
+        if len(n_parts) < len(s_parts):
+            return False
+        return all(fnmatch.fnmatchcase(n_parts[i], s_parts[i]) for i in range(len(s_parts)))
+
+    def sacred_inside(self, path: str) -> tuple[str, ...]:
+        """Return every sacred pattern equal to, enclosing, or potentially matching a descendant of `path`."""
+        norm = _expand(path)
+        n_parts = [p for p in norm.split(os.sep) if p]
+        hits: list[str] = []
+        prefix = norm + os.sep
+        for sp in self.sacred_paths:
+            pat = _expand(sp) if self._has_glob(sp) or sp.startswith("~") else sp
+            if not self._has_glob(pat):
+                if pat == norm or pat.startswith(prefix) or norm.startswith(pat + os.sep):
+                    hits.append(pat)
+                continue
+            if self._matches_sacred(norm, pat):
+                hits.append(pat)
+                continue
+            s_parts = [p for p in pat.split(os.sep) if p]
+            if "**" in s_parts:
+                star_idx = s_parts.index("**")
+                check_len = min(len(n_parts), star_idx)
+                if all(fnmatch.fnmatchcase(n_parts[i], s_parts[i]) for i in range(check_len)):
+                    hits.append(pat)
+                continue
+            if len(n_parts) <= len(s_parts) and all(
+                fnmatch.fnmatchcase(n_parts[i], s_parts[i]) for i in range(len(n_parts))
+            ):
+                hits.append(pat)
+        return tuple(hits)
+
+    def has_sacred_under(self, path: str) -> bool:
+        """True iff `path` is sacred or any sacred pattern (exact or glob) could match at or beneath `path`."""
+        return bool(self.sacred_inside(path))
 
     @staticmethod
     def _matches_worktree_root(norm: str, wt_root: str) -> bool:
@@ -551,7 +641,7 @@ class Policy:
 
         # L0 always overrides every other rule.
         for sacred in self.sacred_paths:
-            if norm == sacred or norm.startswith(sacred + os.sep):
+            if self._matches_sacred(norm, sacred):
                 return ("L0", f"sacred-root:{sacred}")
         for name in DEFAULT_SACRED_BASENAMES:
             if name in parts and name.startswith("."):

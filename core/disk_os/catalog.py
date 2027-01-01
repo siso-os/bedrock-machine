@@ -1232,6 +1232,25 @@ def _path_variants(path: str, norm_home: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _under_or_glob(cvar: str, rvar: str) -> bool:
+    if not any(ch in rvar for ch in "*?["):
+        return _under(cvar, rvar)
+    r_parts = [p for p in rvar.split("/") if p]
+    c_parts = [p for p in cvar.split("/") if p]
+    if "**" in r_parts:
+        if fnmatch.fnmatchcase(cvar, rvar):
+            return True
+        cur = cvar.rsplit("/", 1)[0] if "/" in cvar else ""
+        while cur:
+            if fnmatch.fnmatchcase(cur, rvar):
+                return True
+            cur = cur.rsplit("/", 1)[0] if "/" in cur else ""
+        return False
+    if len(c_parts) < len(r_parts):
+        return False
+    return all(fnmatch.fnmatchcase(c_parts[i], r_parts[i]) for i in range(len(r_parts)))
+
+
 def _any_under(candidates: tuple[str, ...], roots: Any, norm_home: str) -> str | None:
     best: str | None = None
     for root in roots or ():
@@ -1239,7 +1258,7 @@ def _any_under(candidates: tuple[str, ...], roots: Any, norm_home: str) -> str |
             continue
         for rvar in _path_variants(root, norm_home):
             for cvar in candidates:
-                if _under(cvar, rvar):
+                if _under_or_glob(cvar, rvar):
                     if best is None or len(rvar) > len(best):
                         best = rvar
     return best
