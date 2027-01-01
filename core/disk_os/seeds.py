@@ -200,8 +200,7 @@ def prune_seeds(max_age_days, apply=False, *, seeds_root=None, policy=None) -> d
                 if item["age_days"] < max_age_days:
                     continue
                 entry = root / item["key"]
-                if policy and (policy.classify(str(entry))[0] == "L0" or
-                               any(Path(p).is_relative_to(entry) for p in policy.sacred_paths)):
+                if policy and (policy.classify(str(entry))[0] == "L0" or policy.has_sacred_under(str(entry))):
                     continue
                 st = entry.lstat()
                 if not _valid(entry):

@@ -27,6 +27,7 @@ import contextlib
 import glob
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -42,6 +43,7 @@ from disk_os.scanner import (
     _is_db_file,
     _is_sensitive_ignored,
     clean_tracked_db_relpaths,
+    clean_tracked_sensitive_relpaths,
     discover_live_proc_paths,
     discover_service_referenced_paths,
 )
@@ -64,7 +66,7 @@ BULK_DIRS = frozenset(
 
 # Strictly regenerable dep/build/browser cache dirs safe to hibernate inside idle HELD sessions (never .git).
 HIBERNATABLE_SESSION_BULK_DIRS = frozenset(
-    {"node_modules", ".next", ".turbo", ".pnpm-store", ".venv", ".cache", "__pycache__",
+    {"node_modules", ".next", ".turbo", ".pnpm-store", ".venv", ".vite", ".cache", "__pycache__",
      "GPUPersistentCache", "GPUCache", "GrShaderCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
      "ShaderCache", "Code Cache", "Cache_Data"}
 )
@@ -72,6 +74,15 @@ MIN_HELD_BULK_BYTES = 1024 * 1024  # 1 MiB minimum before hibernating a held ses
 DEFAULT_EPHEMERAL_BUDGET_S = 45.0
 EPHEMERAL_HELD_CACHE_TTL_S = 24.0 * 3600.0
 EPHEMERAL_HELD_CACHE_FILENAME = "ephemeral-held-cache.json"
+EPHEMERAL_HELD_CACHE_VERSION = 2
+_NPMRC_MAX_INSPECT_BYTES = 64 * 1024
+_NPMRC_CREDENTIAL_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:_auth\w*|auth_?token|_password|password|passwd|token|secret|apikey|api_key|api-key|bearer|certfile|keyfile|cafile|username)"
+    r"|(?:^|\s)(?:auth|cert|key|email)\s*="
+    r"|//[^/\s]+/:_"
+    r"|://[^/\s@]+:[^/\s@]+@",
+    re.IGNORECASE,
+)
 _CACHEABLE_HOLD_PREFIXES = ("sensitive-file:", "large-files-nowhere-else:")
 _CACHEABLE_HOLD_SUFFIXES = ("(rescue-over-cap)",)
 
@@ -123,7 +134,7 @@ def _load_held_cache(cache_path: str | None, now: float) -> dict[str, dict[str, 
             raw = json.load(fh)
     except (OSError, ValueError):
         return {}
-    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("entries"), dict):
+    if not isinstance(raw, dict) or raw.get("version") != EPHEMERAL_HELD_CACHE_VERSION or not isinstance(raw.get("entries"), dict):
         return {}
     valid: dict[str, dict[str, Any]] = {}
     for k, v in raw["entries"].items():
@@ -157,7 +168,7 @@ def _save_held_cache(cache_path: str | None, entries: dict[str, dict[str, Any]])
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"version": 1, "entries": entries}, fh, separators=(",", ":"))
+            json.dump({"version": EPHEMERAL_HELD_CACHE_VERSION, "entries": entries}, fh, separators=(",", ":"))
         os.replace(tmp, cache_path)
     except OSError:
         with contextlib.suppress(OSError):
@@ -268,11 +279,32 @@ def _tags_on_a_remote(repo: str) -> list[str]:
     return [row.split(" ", 1)[1] for row in here if " " in row and row in there]
 
 
+def _is_benign_npmrc(path: str, st: os.stat_result) -> bool:
+    """True only for small, readable UTF-8 `.npmrc` files with zero credential/auth directives (fail-closed)."""
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _NPMRC_MAX_INSPECT_BYTES:
+        return False
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read().decode("utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if _NPMRC_CREDENTIAL_RE.search(line):
+            return False
+    return True
+
+
 def _is_secret(path: str, st: os.stat_result) -> bool:
     name = os.path.basename(path)
     if not _is_sensitive_ignored(name) or name in BROWSER_LISTS or st.st_size <= 2:  # Two bytes hold no secret.
         return False
-    if not name.lower().endswith(".pem") or not stat.S_ISREG(st.st_mode) or st.st_size > 4 * NOTE_MAX_BYTES:
+    low = name.lower()
+    if low == ".npmrc":
+        return not _is_benign_npmrc(path, st)
+    if not low.endswith(".pem") or not stat.S_ISREG(st.st_mode) or st.st_size > 4 * NOTE_MAX_BYTES:
         return True
     try:
         with open(path, "rb") as fh:
@@ -301,7 +333,7 @@ def _inspect_session(
     found: dict[str, int] = {}
     repos: list[str] = []
     bare_repos: list[str] = []
-    pending_dbs: list[tuple[str, str]] = []
+    pending_tracked_sensitive: list[tuple[str, str]] = []
     stack: list[tuple[str, bool]] = [(path, False)]
     checked = 0
 
@@ -356,8 +388,8 @@ def _inspect_session(
             fn = entry.name
             fp = entry.path
             if not in_bulk and _is_secret(fp, fst):
-                if _is_db_file(fn) and any(cur == r or cur.startswith(r + os.sep) for r in repos):
-                    pending_dbs.append((fp, fn))
+                if any(cur == r or cur.startswith(r + os.sep) for r in repos):
+                    pending_tracked_sensitive.append((fp, fn))
                 else:
                     return (f"sensitive-file:{fn}", 0, [])
             total += fst.st_size
@@ -366,18 +398,28 @@ def _inspect_session(
             if fst.st_mtime > cutoff:
                 return ("recent-activity", 0, [])
             found[fp] = fst.st_size
-    if pending_dbs:
+    if pending_tracked_sensitive:
         repo_db_cache: dict[str, frozenset[str]] = {}
-        for fp, fn in pending_dbs:
+        repo_sens_cache: dict[str, frozenset[str]] = {}
+        for fp, fn in pending_tracked_sensitive:
             owner = max((r for r in repos if fp.startswith(r + os.sep)), key=len, default=None)
             if owner is None:
                 return (f"sensitive-file:{fn}", 0, [])
-            dbs = repo_db_cache.get(owner)
-            if dbs is None:
-                dbs = clean_tracked_db_relpaths(owner)
-                repo_db_cache[owner] = dbs
-            if os.path.relpath(fp, owner).replace(os.sep, "/") not in dbs:
-                return (f"sensitive-file:{fn}", 0, [])
+            rel = os.path.relpath(fp, owner).replace(os.sep, "/")
+            if _is_db_file(fn):
+                dbs = repo_db_cache.get(owner)
+                if dbs is None:
+                    dbs = clean_tracked_db_relpaths(owner)
+                    repo_db_cache[owner] = dbs
+                if rel not in dbs:
+                    return (f"sensitive-file:{fn}", 0, [])
+            else:
+                sens = repo_sens_cache.get(owner)
+                if sens is None:
+                    sens = clean_tracked_sensitive_relpaths(owner)
+                    repo_sens_cache[owner] = sens
+                if rel not in sens:
+                    return (f"sensitive-file:{fn}", 0, [])
     for repo in repos:
         why = _repo_hold_reason(repo)
         if why:
@@ -439,7 +481,7 @@ def _hibernate_held_session_bulk(
                 continue
             if dst.st_uid != my_uid or dst.st_dev != root_dev or os.path.ismount(dp):
                 continue
-            if policy.classify(dp)[0] == "L0":
+            if policy.classify(dp)[0] == "L0" or policy.has_sacred_under(dp):
                 continue
             if any(p == dp or p.startswith(dp + os.sep) or dp.startswith(p + os.sep) for p in service_refs):
                 continue
@@ -493,9 +535,16 @@ def _hibernate_held_session_bulk(
                 if any(p == dp or p.startswith(dp + os.sep) for p in live):
                     continue
                 try:
+                    cur_st = os.lstat(cur)
+                except OSError:
+                    cur_st = None
+                try:
                     safe_rmdir_beneath(cur, d, root_dev, dst.st_ino)
                 except (OSError, FsOpError):
                     continue
+                if cur_st is not None:
+                    with contextlib.suppress(OSError):
+                        os.utime(cur, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns))
                 if store is not None and hasattr(store, "record_receipt"):
                     store.record_receipt(
                         tenant="default",
@@ -514,6 +563,277 @@ def _hibernate_held_session_bulk(
             hibernated.append({"path": dp, "bytes": sz, "kind": d})
         dirs[:] = keep_dirs
     return reclaimed, hibernated, live, live_refreshed_at
+
+
+def _verify_bulk_dir_safe(dp: str, root_dev: int, deadline: float | None = None) -> tuple[bool, int]:
+    """Fail-closed walk of a regenerable bulk dir: zero `.git`, zero nested mounts, zero secrets."""
+    sz = 0
+    stack = [dp]
+    checked = 0
+    while stack:
+        if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+            return (False, 0)
+        bcur = stack.pop()
+        try:
+            with os.scandir(bcur) as it:
+                for entry in it:
+                    checked += 1
+                    if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+                        return (False, 0)
+                    name = entry.name
+                    if name == ".git":
+                        return (False, 0)
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return (False, 0)
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        if st.st_dev != root_dev or os.path.ismount(entry.path):
+                            return (False, 0)
+                        stack.append(entry.path)
+                    else:
+                        if _is_secret(entry.path, st):
+                            return (False, 0)
+                        sz += int(getattr(st, "st_blocks", 0)) * 512 or st.st_size
+        except OSError:
+            return (False, 0)
+    return (True, sz)
+
+
+def _has_recent_non_bulk(
+    sub_dirs: list[tuple[str, int]],
+    root_dev: int,
+    cutoff: float,
+    deadline: float | None = None,
+    max_sub_depth: int = 4,
+) -> bool:
+    """True (or fail-closed True on error/budget) if any non-bulk sibling subtree was modified after `cutoff`."""
+    stack: list[tuple[str, int]] = [(p, 0) for p, _ in sub_dirs]
+    checked = 0
+    while stack:
+        if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+            return True
+        cur, depth = stack.pop()
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return True
+        if st.st_mtime > cutoff:
+            return True
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    checked += 1
+                    if deadline is not None and (checked & 255) == 0 and time.monotonic() > deadline:
+                        return True
+                    name = entry.name
+                    if name in BULK_DIRS or name in HIBERNATABLE_SESSION_BULK_DIRS:
+                        continue
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        return True
+                    if stat.S_ISLNK(est.st_mode):
+                        continue
+                    if est.st_mtime > cutoff:
+                        return True
+                    if stat.S_ISDIR(est.st_mode) and depth < max_sub_depth:
+                        if est.st_dev == root_dev and not os.path.ismount(entry.path):
+                            stack.append((entry.path, depth + 1))
+        except OSError:
+            return True
+    return False
+
+
+def hibernate_bulk_roots(
+    policy: Policy,
+    store: LeaseStore | None,
+    min_idle_hours: float = 48.0,
+    dry_run: bool = True,
+    min_bulk_bytes: int = MIN_HELD_BULK_BYTES,
+    max_depth: int = 6,
+    budget_s: float | None = DEFAULT_EPHEMERAL_BUDGET_S,
+) -> dict[str, Any]:
+    """Safely hibernate ONLY `HIBERNATABLE_SESSION_BULK_DIRS` inside idle `policy.bulk_hibernation_roots`.
+
+    Never deletes non-bulk files, scripts, archives, `.git` checkouts, or sacred L0 paths.
+    """
+    if not policy.bulk_hibernation_roots:
+        return {
+            "dry_run": dry_run,
+            "hibernated_bulk_count": 0,
+            "hibernated_bulk_bytes": 0,
+            "hibernated_bulk": [],
+            "roots_scanned": 0,
+            "truncated": False,
+        }
+    now = time.time()
+    deadline = (time.monotonic() + budget_s) if (budget_s is not None and budget_s > 0) else None
+    my_uid = os.getuid()
+    service_refs = discover_service_referenced_paths()
+    live = discover_live_proc_paths()
+    live_refreshed_at = time.monotonic()
+    leased: set[str] | None = store.active_paths() if store is not None and hasattr(store, "active_paths") else None
+
+    seen_roots: set[str] = set()
+    root_items: list[tuple[str, float]] = []
+    for spec in policy.bulk_hibernation_roots:
+        pattern = str(spec.get("root") or "")
+        if not pattern:
+            continue
+        entry_idle = spec.get("min_idle_hours")
+        idle_h = float(entry_idle) if entry_idle is not None else float(min_idle_hours)
+        cutoff = now - idle_h * 3600.0
+        for cand in sorted(glob.glob(pattern)):
+            if os.path.islink(cand) or not os.path.isdir(cand):
+                continue
+            real = os.path.realpath(cand)
+            if real in seen_roots:
+                continue
+            seen_roots.add(real)
+            root_items.append((real, cutoff))
+
+    hibernated: list[dict[str, Any]] = []
+    reclaimed = 0
+    roots_scanned = 0
+    truncated = False
+
+    def _has_lease(p: str) -> bool:
+        if store is None:
+            return False
+        if leased is not None and not any(p == lp or p.startswith(lp + os.sep) or lp.startswith(p + os.sep) for lp in leased):
+            return False
+        return bool(store.active_owners_for_path(p))
+
+    for root_real, cutoff in root_items:
+        if deadline is not None and time.monotonic() > deadline:
+            truncated = True
+            break
+        if policy.classify(root_real)[0] == "L0":
+            continue
+        try:
+            root_st = os.lstat(root_real)
+        except OSError:
+            continue
+        if root_st.st_uid != my_uid or stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            continue
+        if any(p == root_real or root_real.startswith(p + os.sep) for p in service_refs):
+            continue
+        if _has_lease(root_real):
+            continue
+        root_dev = root_st.st_dev
+        roots_scanned += 1
+        stack: list[tuple[str, int]] = [(root_real, 0)]
+        while stack:
+            if deadline is not None and time.monotonic() > deadline:
+                truncated = True
+                break
+            cur, depth = stack.pop()
+            try:
+                cur_st = os.lstat(cur)
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            cur_recent = cur_st.st_mtime > cutoff
+            bulk_candidates: list[tuple[str, str, os.stat_result]] = []
+            sub_dirs: list[tuple[str, int]] = []
+            for entry in entries:
+                name = entry.name
+                if name == ".git":
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    if st.st_dev != root_dev or os.path.ismount(entry.path):
+                        continue
+                    if name in HIBERNATABLE_SESSION_BULK_DIRS:
+                        bulk_candidates.append((name, entry.path, st))
+                    elif depth < max_depth:
+                        if policy.classify(entry.path)[0] != "L0":
+                            sub_dirs.append((entry.path, depth + 1))
+                else:
+                    if st.st_mtime > cutoff:
+                        cur_recent = True
+
+            for sub_p, sub_d in sub_dirs:
+                stack.append((sub_p, sub_d))
+
+            if cur_recent or not bulk_candidates:
+                continue
+            if sub_dirs and _has_recent_non_bulk(sub_dirs, root_dev, cutoff, deadline=deadline):
+                continue
+            if any(p == cur or p.startswith(cur + os.sep) for p in live):
+                continue
+            if any(p == cur or p.startswith(cur + os.sep) or cur.startswith(p + os.sep) for p in service_refs):
+                continue
+            if _has_lease(cur):
+                continue
+
+            for d_name, dp, dst in bulk_candidates:
+                if deadline is not None and time.monotonic() > deadline:
+                    truncated = True
+                    break
+                if dst.st_uid != my_uid or dst.st_mtime > cutoff:
+                    continue
+                if policy.classify(dp)[0] == "L0" or policy.has_sacred_under(dp):
+                    continue
+                if any(p == dp or p.startswith(dp + os.sep) or dp.startswith(p + os.sep) for p in service_refs):
+                    continue
+                if _has_lease(dp):
+                    continue
+                safe, sz = _verify_bulk_dir_safe(dp, root_dev, deadline=deadline)
+                if not safe or sz < min_bulk_bytes:
+                    continue
+                if not dry_run:
+                    if sys.platform != "darwin" or (time.monotonic() - live_refreshed_at) >= LIVE_REFRESH_S:
+                        live = discover_live_proc_paths()
+                        live_refreshed_at = time.monotonic()
+                    if any(p == cur or p.startswith(cur + os.sep) or p == dp or p.startswith(dp + os.sep) for p in live):
+                        continue
+                    try:
+                        pre_cur_st = os.lstat(cur)
+                    except OSError:
+                        pre_cur_st = None
+                    try:
+                        safe_rmdir_beneath(cur, d_name, root_dev, dst.st_ino)
+                    except (OSError, FsOpError):
+                        continue
+                    if pre_cur_st is not None:
+                        with contextlib.suppress(OSError):
+                            os.utime(cur, ns=(pre_cur_st.st_atime_ns, pre_cur_st.st_mtime_ns))
+                    if store is not None and hasattr(store, "record_receipt"):
+                        store.record_receipt(
+                            tenant=policy.tenant,
+                            action="HIBERNATE_BULK_ROOT",
+                            level="L1",
+                            path=dp,
+                            dest_kind="hibernated-bulk-root",
+                            dest_ref=root_real,
+                            proofs=[
+                                {"check": "declared-bulk-hibernation-root"},
+                                {"check": "idle-parent-and-bulk-dir"},
+                                {"check": "allowlisted-bulk-dir", "name": d_name},
+                                {"check": "zero-git-secret-mount-live-L0", "bytes": sz},
+                            ],
+                        )
+                reclaimed += sz
+                hibernated.append({"path": dp, "bytes": sz, "kind": d_name})
+
+    return {
+        "dry_run": dry_run,
+        "hibernated_bulk_count": len(hibernated),
+        "hibernated_bulk_bytes": reclaimed,
+        "hibernated_bulk": hibernated[:50],
+        "roots_scanned": roots_scanned,
+        "truncated": truncated,
+    }
 
 
 def _keep_notes(session: str, notes: list[str]) -> str | None:

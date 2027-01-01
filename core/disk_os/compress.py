@@ -198,7 +198,7 @@ def _make_l0_dir_check(policy: Policy, folder: str) -> Callable[[str, str], bool
                     return (path, real)
         return (path,)
 
-    has_nested_sacred = any(
+    has_nested_sacred = policy.has_sacred_under(folder) or any(
         v.startswith(prefix) for p in policy.sacred_paths for v in _variants(p)
     )
     has_primary_overlap = any(

@@ -492,7 +492,7 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
     for name in additions:
         f = repo / name
         if not f.is_file() or f.resolve() != f or _is_sensitive_ignored(name) or policy.classify(str(f))[0] == "L0":
-            raise ArchiveError("sensitive, missing or unsafe addition")
+            raise ArchiveError(f"sensitive, missing or unsafe addition: {name}")
     with tempfile.TemporaryDirectory(prefix="disk-preserve-") as temp:
         tmp = Path(temp)
         git(tmp, "init", "-q")
@@ -518,7 +518,7 @@ def preserve(path: str, policy: Policy, store: LeaseStore, tenant: str, approved
         changed = git(tmp, "diff", "--name-only", "-z", head, tree)
         for name in filter(None, changed.split("\0")):
             if _is_sensitive_ignored(name) or policy.classify(str(repo / name))[0] == "L0":
-                raise ArchiveError("sensitive tracked change")
+                raise ArchiveError(f"sensitive tracked change: {name}")
         # A shallow clone lacks ancestors past its graft, so a separate saves repo rejects parent links.
         # Record a self-contained root snapshot for shallow->to while preserving `-p head` on full repos.
         if is_shallow and to:

@@ -703,6 +703,56 @@ def clean_tracked_db_relpaths(repo: str, timeout: float = 10.0) -> frozenset[str
     return frozenset(clean)
 
 
+def clean_tracked_sensitive_relpaths(repo: str, timeout: float = 10.0) -> frozenset[str]:
+    """Return POSIX relative paths of unmodified git-tracked non-DB sensitive-named files (e.g. `.env`, `.npmrc`).
+
+    Fail-closed: any git error, assume-unchanged/skip-worktree flag, or local tracked edit excludes the file.
+    """
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        ls_proc = subprocess.run(
+            ["git", "-C", repo, "--no-optional-locks", "ls-files", "-v", "-z"],
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+        if ls_proc.returncode != 0:
+            return frozenset()
+        st_proc = subprocess.run(
+            ["git", "-C", repo, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+             "--ignored=no", "--untracked-files=no", "--no-renames"],
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+        if st_proc.returncode != 0:
+            return frozenset()
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+
+    tracked_sensitive: set[str] = set()
+    for raw in ls_proc.stdout.split(b"\x00"):
+        if len(raw) < 3 or raw[1:2] != b" ":
+            continue
+        if raw[:1] != b"H":
+            continue
+        rel = raw[2:].decode("utf-8", errors="surrogateescape")
+        if _is_sensitive_ignored(rel) and not _is_db_file(rel):
+            tracked_sensitive.add(rel)
+
+    if not tracked_sensitive:
+        return frozenset()
+
+    dirty: set[str] = set()
+    for raw in st_proc.stdout.split(b"\x00"):
+        if len(raw) < 4:
+            continue
+        dirty.add(raw[3:].decode("utf-8", errors="surrogateescape"))
+
+    return frozenset(rel for rel in tracked_sensitive if rel not in dirty)
+
+
 def _count_sensitive_ignored(
     wt_path: str,
     max_depth: int = 4,

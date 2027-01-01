@@ -272,6 +272,8 @@ def _protection_reason(
     level, why = policy.classify(real)
     if level == "L0":
         return f"sacred-L0:{why}"
+    if policy.has_sacred_under(real):
+        return "sacred-path"
     if ctx is not None:
         if ctx.sacred_index.overlaps(real):
             return "sacred-path"
