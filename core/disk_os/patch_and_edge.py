@@ -45,6 +45,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 SCHEMA = "siso.machine-patch-edge/1"
@@ -65,6 +66,7 @@ DEFAULT_MAX_SPOOL_DEPTH = 100
 DEFAULT_MAX_SPOOL_AGE_SECONDS = 3600.0
 DEFAULT_HEADLESS_TARGETS: Tuple[str, ...] = ("multi-user.target",)
 DEFAULT_PROBE_TIMEOUT_SECONDS = 5.0
+THROTTLE_SAMPLE_SECONDS = 1.0
 
 _UPS_FAULT_TOKENS = frozenset({"LB", "RB", "OVER", "FAULT", "REPLACE", "ALARM", "TRIM", "BOOST"})
 _PACMAN_TS_RE = re.compile(r"^\[([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[^\]]*)\]\s+(.*)$")
@@ -1064,6 +1066,7 @@ def collect_edge_facts(
     spool_dir: Optional[Union[str, Path]] = None,
     now_iso: Optional[Union[str, datetime]] = None,
     timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Collect headless appliance & edge-device facts (thermal, power, peripherals, LAN, spool, watchdog)."""
     root = Path(fs_root)
@@ -1073,6 +1076,7 @@ def collect_edge_facts(
 
     zones = _read_thermal_zones(root)
     throttle_count = _read_thermal_throttle_count(root)
+    throttle_read_at = time.monotonic()
     power = _read_power_supply(root, sys_name, run, timeout_seconds)
     interfaces = _read_interfaces(root, required_interfaces)
 
@@ -1105,13 +1109,20 @@ def collect_edge_facts(
         if rc_bt == 0 and out_bt.strip():
             boot_target = out_bt.strip()
 
+    # The kernel counts from boot, so one reading only says that it happened once. Slowed down now is a count that still grows.
+    throttle_growth = None
+    if throttle_count:
+        sleep(max(0.0, THROTTLE_SAMPLE_SECONDS - (time.monotonic() - throttle_read_at)))
+        throttle_growth = max(0, (_read_thermal_throttle_count(root) or 0) - throttle_count)
+
     return {
         "os_family": "macos" if sys_name == "darwin" else sys_name,
         "always_on": always_on,
         "thermal_zones": zones,
         "thermal_throttle_count": throttle_count,
         "thermal_source": "sysfs_thermal" if zones else "unavailable",
-        "throttled": bool(throttle_count and throttle_count > 0),
+        "thermal_throttle_growth": throttle_growth,
+        "throttled": bool(throttle_growth),
         "power": power,
         "peripherals": peripherals_out,
         "required_peripherals": [dict(p) if isinstance(p, Mapping) else {"name": str(p), "glob": str(p)} for p in required_peripherals],
@@ -1202,7 +1213,10 @@ def audit_edge_devices(
             device_name,
             "Active thermal throttling detected on edge appliance.",
             severity="fail",
-            detail={"thermal_throttle_count": facts.get("thermal_throttle_count")},
+            detail={
+                "thermal_throttle_count": facts.get("thermal_throttle_count"),
+                "thermal_throttle_growth": facts.get("thermal_throttle_growth"),
+            },
             fix="Inspect cooling hardware and thermal paste before performance degradation becomes outage.",
         ))
 
