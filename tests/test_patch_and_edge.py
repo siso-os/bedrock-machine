@@ -467,6 +467,37 @@ class EdgeDeviceAuditorTests(unittest.TestCase):
             self.assertIn("spool_item_stale", codes)
             self.assertIn("boot_target_not_headless", codes)
 
+    def test_throttling_is_a_count_that_still_grows(self) -> None:
+        # Pitt, 1 January 2027: 58,425,650 since boot, read as "active throttling" on every run.
+        for later, throttled in ((58_425_650, False), (58_425_655, True)):
+            with self.subTest(later=later), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                count = root / "sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count"
+                count.parent.mkdir(parents=True)
+                count.write_text("58425650\n")
+                facts = pe.collect_edge_facts(
+                    fs_root=root,
+                    platform_system="Linux",
+                    runner=lambda _cmd, _t: (127, "", ""),
+                    now_iso=NOW_ISO,
+                    sleep=lambda _s: count.write_text(f"{later}\n") and None,
+                )
+                self.assertEqual(facts["throttled"], throttled)
+                self.assertEqual(facts["thermal_throttle_growth"], later - 58_425_650)
+                codes = {f["code"] for f in pe.audit_edge_devices(facts, now_iso=NOW_ISO)["failures"]}
+                self.assertEqual("thermal_throttling" in codes, throttled)
+
+    def test_a_machine_that_never_throttled_is_not_kept_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            facts = pe.collect_edge_facts(
+                fs_root=Path(td),
+                platform_system="Linux",
+                runner=lambda _cmd, _t: (127, "", ""),
+                now_iso=NOW_ISO,
+                sleep=lambda _s: self.fail("slept with nothing to measure"),
+            )
+        self.assertFalse(facts["throttled"])
+
 
 if __name__ == "__main__":
     unittest.main()
