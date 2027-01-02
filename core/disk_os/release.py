@@ -24,6 +24,7 @@ pressure probe propose reapers redact release restore_drill router rust_tools sa
 thin tiering timebase tmpwatch topology tracker traits tune update usage
 """.split()
 _RECEIVER = "__init__ archive cli database disk ed25519 engine errors fetch library state trust".split()
+_AGENCY = "__init__ cli client contract faults rings".split()
 _PG_PLAN = "__init__ cli out_of_band_alert planner".split()
 _PG_RECOVERY = "__init__ cli logical pg physical proof wal_copy".split()
 _ERP_SWITCH = "__init__ cli contract control supervisor".split()
@@ -33,12 +34,13 @@ _CRATES = {
     "uptime-agent": tuple(f"src/{name}.rs" for name in "cgroup config daemon json lib main packet probe state".split()),
 }
 PUBLIC_FILES = (
-    "bin/born", "bin/siso-alert-doctor", "bin/siso-autonomic", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-log-scrub",
+    "bin/agency", "bin/born", "bin/siso-alert-doctor", "bin/siso-autonomic", "bin/siso-disk", "bin/siso-disk-mcp", "bin/siso-expiry-check", "bin/siso-log-scrub",
     "bin/siso-machine-doctor",
     "bin/siso-patch-edge", "bin/siso-release-receive", "bin/siso-uptime-agent", "bin/siso-vault-serve",
     "ops/machine_doctor.py",
     *(f"core/disk_os/{name}.py" for name in _MODULES),
     *(f"core/disk_os/release_receiver/{name}.py" for name in _RECEIVER),
+    *(f"core/disk_os/agency/{name}.py" for name in _AGENCY),
     *(f"core/disk_os/pg_plan/{name}.py" for name in _PG_PLAN),
     *(f"core/disk_os/pg_recovery/{name}.py" for name in _PG_RECOVERY),
     *(f"core/disk_os/erp_switch/{name}.py" for name in _ERP_SWITCH),

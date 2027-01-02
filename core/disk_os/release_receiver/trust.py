@@ -133,21 +133,19 @@ def _command(value: Any, name: str) -> None:
         raise Refused("manifest_invalid", field=name)
 
 
-def read_manifest(raw: bytes, keys: KeyStore, now: dt.datetime, installed: Optional[str] = None) -> Dict[str, Any]:
-    """Verify first, then believe. Everything after the signature check reads signed bytes only.
-
-    `installed` is the digest of the running release: that one may expire without failing every later look."""
+def read_signed(raw: bytes, keys: KeyStore, schema: str, what: str = "manifest") -> Dict[str, Any]:
+    """Verify first, then believe. Every signed record comes through here, so there is one signature check to get right."""
     if len(raw) > MANIFEST_MAX_BYTES:
-        raise Refused("manifest_too_large")
+        raise Refused(f"{what}_too_large")
     try:
         manifest = strict_json(raw)
     except (ValueError, RecursionError):
-        raise Refused("manifest_unreadable") from None
-    if manifest.get("schema") != MANIFEST_SCHEMA:
-        raise Refused("manifest_schema_unknown", expected=MANIFEST_SCHEMA)
+        raise Refused(f"{what}_unreadable") from None
+    if manifest.get("schema") != schema:
+        raise Refused(f"{what}_schema_unknown", expected=schema)
     signature = manifest.get("signature")
     if not isinstance(signature, str) or not signature:
-        raise Refused("unsigned_manifest")
+        raise Refused(f"unsigned_{what}")
     public_key = keys.usable(manifest.get("key_id"))
     try:
         raw_signature = base64.b64decode(signature, validate=True)
@@ -155,7 +153,14 @@ def read_manifest(raw: bytes, keys: KeyStore, now: dt.datetime, installed: Optio
         raise Refused("signature_invalid") from None
     if not ed25519.verify(public_key, canonical_bytes(manifest), raw_signature):
         raise Refused("signature_invalid")
+    return manifest
 
+
+def read_manifest(raw: bytes, keys: KeyStore, now: dt.datetime, installed: Optional[str] = None) -> Dict[str, Any]:
+    """A signed release contract. Everything here reads signed bytes only.
+
+    `installed` is the digest of the running release: that one may expire without failing every later look."""
+    manifest = read_signed(raw, keys, MANIFEST_SCHEMA)
     missing, extra = REQUIRED - set(manifest), set(manifest) - REQUIRED - OPTIONAL
     if missing or extra:
         raise Refused("manifest_invalid", missing=sorted(missing), unknown=sorted(extra))

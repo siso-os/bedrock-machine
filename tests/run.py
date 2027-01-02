@@ -34,11 +34,12 @@ TESTS = pathlib.Path(__file__).resolve().parent
 ROOT = TESTS.parent
 TIMEOUT_S = 600
 SPLIT = (  # slow or multi-class files, run class by class
-    "erp_switch", "pg_recovery", "planted_bugs", "release_receiver", "restore_drill", "site_facts",
+    "agency", "erp_switch", "pg_recovery", "planted_bugs", "release_receiver", "restore_drill", "site_facts",
     "v29", "v33", "v34", "v36", "v40", "v43", "v47", "v51",
 )
 SPLIT_METHODS = frozenset({  # heavy classes with independent methods, split per test method
     # test_erp_switch.Switch is intentionally kept unsplit: its setUpClass starts PostgreSQL + proof().
+    "tests.test_agency.Cut",
     "tests.test_planted_bugs.PlantedBugs",
     "tests.test_site_facts.SiteFacts",
     "tests.test_release_receiver.PowerCuts",

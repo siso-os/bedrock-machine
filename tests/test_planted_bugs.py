@@ -94,6 +94,32 @@ PG_BUGS = (
 )
 
 
+AGENCY_BUGS = (
+    ("a stranger's release is installed", "release_receiver/trust.py", "if not ed25519.verify(public_key, canonical_bytes(manifest), raw_signature):",
+     "if False:", "test_agency.Upgrade.test_nothing_is_written_or_run_before_the_signatures_hold"),
+    ("a ring opens while the one before still soaks", "agency/rings.py", "        if now < until:", "        if False:",
+     "test_agency.Rings.test_each_ring_waits_for_the_ones_before"),
+    ("a silent ring counts as healthy", "agency/rings.py", 'if earlier["reports"] < earlier["min_reports"]:', "if False:",
+     "test_agency.Rings.test_each_ring_waits_for_the_ones_before"),
+    ("faults no longer stop a rollout", "agency/rings.py", 'if elevated(ring, rollout["max_fault_bp"]):', "if False:",
+     "test_agency.Reports.test_a_bad_release_stops_at_the_first_ring_by_itself"),
+    ("a replayed rollout hides a halt", "agency/client.py", 'if rollout["revision"] < newest:', "if False:",
+     "test_agency.Upgrade.test_a_replayed_record_cannot_hide_a_halt"),
+    ("the rehearsal is skipped", "agency/client.py", "        self._rehearse(manifest, package)\n", "",
+     "test_agency.Upgrade.test_a_bad_migration_is_found_before_anything_stops"),
+    ("a release may patch the client's own code", "agency/client.py", "        if self.damaged_bundles():", "        if False:",
+     "test_agency.Beside.test_an_upgrade_that_patches_own_code_is_undone"),
+    ("an unknown key leaves the machine", "agency/faults.py", "        if name not in FIELDS:", "        if False:",
+     "test_agency.Private.test_unknown_keys_are_refused_and_not_repeated"),
+    ("a value that does not fit is sent", "agency/faults.py", "        if not fine:", "        if False:",
+     "test_agency.Private.test_planted_personal_data_is_refused_in_every_field"),
+    ("a private pack name is reported", "agency/faults.py", " and (known is None or known.issuperset(ids))", "",
+     "test_agency.Private.test_a_private_pack_name_never_leaves"),
+    ("words are hashed instead of refused", "agency/faults.py", "_RULE.fullmatch(text.strip()):", "text.strip():",
+     "test_agency.Private.test_words_get_no_fingerprint"),
+)
+
+
 def pg_outcome(bug):
     """Require an assertion failure in the named test. Setup or subprocess errors do not kill a mutant."""
     _, name, old, new, test = bug
@@ -233,6 +259,12 @@ class PlantedBugs(unittest.TestCase):
     def test_every_enroll_bug_is_noticed(self) -> None:
         with ThreadPoolExecutor(4) as pool:
             for bug, got in zip(ENROLL_BUGS, pool.map(enroll_outcome, ENROLL_BUGS)):
+                with self.subTest(bug[0]):
+                    self.assertEqual(got, "failed")
+
+    def test_every_agency_bug_is_noticed(self) -> None:
+        with ThreadPoolExecutor(4) as pool:
+            for bug, got in zip(AGENCY_BUGS, pool.map(pg_outcome, AGENCY_BUGS)):
                 with self.subTest(bug[0]):
                     self.assertEqual(got, "failed")
 

@@ -26,6 +26,7 @@ Homepage = "https://disk-os.sisolabs.space"
 Repository = "https://github.com/siso-os/bedrock-machine"
 
 [project.scripts]
+agency = "disk_os.agency.cli:main"
 siso-autonomic = "disk_os.autonomic:main"
 siso-disk = "disk_os.cli:main"
 siso-disk-mcp = "disk_os.disk_mcp:main"
@@ -39,6 +40,7 @@ siso-patch-edge = "disk_os.patch_and_edge:main"
 include-package-data = false
 packages = [
     "disk_os",
+    "disk_os.agency",
     "disk_os.erp_switch",
     "disk_os.local_admission",
     "disk_os.pg_plan",

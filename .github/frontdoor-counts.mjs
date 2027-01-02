@@ -262,13 +262,14 @@ function countTupleBlockItems(source, name) {
 function countPlantedFaults(root) {
   const path = join(root, 'tests', 'test_planted_bugs.py');
   if (!existsSync(path)) {
-    return { receiver: 0, enroll: 0, postgres: 0, total: 0 };
+    return { receiver: 0, enroll: 0, postgres: 0, agency: 0, total: 0 };
   }
   const source = readText(path);
   const receiver = countTupleBlockItems(source, 'BUGS');
   const enroll = countTupleBlockItems(source, 'ENROLL_BUGS');
   const postgres = countTupleBlockItems(source, 'PG_BUGS');
-  return { receiver, enroll, postgres, total: receiver + enroll + postgres };
+  const agency = countTupleBlockItems(source, 'AGENCY_BUGS');
+  return { receiver, enroll, postgres, agency, total: receiver + enroll + postgres + agency };
 }
 
 function discoverRustCrates(root) {
@@ -452,7 +453,7 @@ export function renderBlock(blockName, counts) {
       `|---|---|---|---|`,
       `| Automated Python test suite (Linux + macOS CI parity) | **${pythonTests.total}** tests across **${pythonTests.testFiles}** files (**${pythonTests.shared}** shared · **${pythonTests.linuxOnly}** Linux-only · **${pythonTests.macosOnly}** macOS-only) | \`0\` failed, \`0\` skipped (any skip fails CI) | [\`site-facts.json\`](site-facts.json) |`,
       `| Native helpers & Rust workspace crates | **${rust.count}** Rust crates (${crateSummary}, **${rust.tests}** \`#[test]\` cases) + **${code.nativeCFiles}** optional C11 helpers | Zero external crate deps; \`#![forbid(unsafe_code)]\` | [\`tests/test_rust_tools.py\`](tests/test_rust_tools.py) |`,
-      `| Planted safety-bug proof (\`test_planted_bugs.py\`) | **${plantedFaults.total} / ${plantedFaults.total}** mutants caught (**${plantedFaults.receiver}** release-receiver · **${plantedFaults.enroll}** client-enroll · **${plantedFaults.postgres}** PostgreSQL) | Every mutant fails its test; clean code passes | [\`tests/test_planted_bugs.py\`](tests/test_planted_bugs.py) |`,
+      `| Planted safety-bug proof (\`test_planted_bugs.py\`) | **${plantedFaults.total} / ${plantedFaults.total}** mutants caught (**${plantedFaults.receiver}** release-receiver · **${plantedFaults.enroll}** client-enroll · **${plantedFaults.postgres}** PostgreSQL · **${plantedFaults.agency}** agency client) | Every mutant fails its test; clean code passes | [\`tests/test_planted_bugs.py\`](tests/test_planted_bugs.py) |`,
       `| Shipped surface & kernel boundary fence | **${commands.bin}** \`bin/\` commands + **${commands.coreCli}** core module CLIs (**${commands.totalCapabilities}** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **${counts.layers.count}**-layer [` + '`layers.json`' + `](layers.json) holds | [\`tests/test_boundary.py\`](tests/test_boundary.py) |`,
       `| Proof, gate & inspection scripts (3-clock CI) | **${gates.scriptCount}** gate/emitter scripts · **${gates.clockCount}** clocks (${clockList}) · **${gates.pinnedSources}** pinned upstream sources | Zero-drift Bedrock **${bedrockPin.version}** (\`${bedrockPin.shortCommit}\`, **${bedrockPin.consumers}** pin consumers, \`max_drift: ${bedrockPin.maxDrift}\`) | [\`bedrock-ci.json\`](bedrock-ci.json) · [\`wiring-gate.config.json\`](wiring-gate.config.json) |`,
       `| Power-cut crash recovery & outbound hold | Cut off at every disk write (\`CutDisk\` fault injection); restores or halts with \`OUTBOUND_PAUSED.json\` | Never overwrites post-flip writes; never double-sends | [\`docs/RELEASE-RECEIVER.md\`](docs/RELEASE-RECEIVER.md) |`,
@@ -469,7 +470,7 @@ export function renderBlock(blockName, counts) {
       `| [\`ops/\`](ops) | **${code.opsFiles}** single-purpose host tools (\`client_enroll.py\`, \`client_health.py\`, \`turn_scheduler.py\`, \`cpu_pool.py\`, \`vm_admit.py\`, \`can-move\`, \`timeout\`) | \`core/\` |`,
       `| [\`bin/\`](bin) | **${commands.bin}** CLI entrypoints + [\`check-repo.py\`](bin/check-repo.py) & deterministic [\`emit-site-facts.py\`](bin/emit-site-facts.py) | \`core/\`, \`ops/\` |`,
       `| [\`tests/\`](tests) | **${pythonTests.total}** Python tests across **${pythonTests.testFiles}** files, boundary gates, OS parity markers ([\`only_on.py\`](tests/only_on.py)), **${plantedFaults.total}** planted-bug proofs | \`core/\`, \`ops/\`, \`bin/\` |`,
-      `| [\`docs/\`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |`,
+      `| [\`docs/\`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [Agency client](docs/AGENCY.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |`,
       `| [\`_archive/\`](_archive/README.md) | Retired code | Forbidden — nothing may import it |`,
     ].join('\n');
   }
