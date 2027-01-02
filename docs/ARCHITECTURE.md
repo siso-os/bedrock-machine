@@ -45,6 +45,12 @@ On a Btrfs disk `spaces.py` makes each folder a subvolume. Linux lets a normal u
 It checks a signature, backs up the database, migrates a copy, swaps one link, checks health, and goes back if that is safe. If it cannot
 prove that, it stops for a person. [RELEASE-RECEIVER.md](RELEASE-RECEIVER.md) has the details.
 
+## The Agency OS client: `core/disk_os/agency`
+
+It puts four things around the receiver: rings that open one after the other, a rehearsal on a copy before anything stops, the client's own
+code in read-only bundles beside the core, and fault reports that hold no personal data. It adds steps to the receiver's own
+`_install`, `_stage` and `_healthy`, so there is still one signature check and one way back. [AGENCY.md](AGENCY.md) has the details.
+
 ## Two ways to install a release
 
 | | `siso-release-receive` | `siso-client-enroll` |

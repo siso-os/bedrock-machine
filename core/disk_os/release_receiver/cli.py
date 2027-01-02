@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from .engine import EXIT_NEEDS_HUMAN, EXIT_REFUSED, Receiver
 from .errors import NeedsHuman, Refused
@@ -73,6 +73,25 @@ def _run(args: argparse.Namespace) -> Any:
     return receiver.status()
 
 
+def answer(run: Callable[[], Any], as_json: bool) -> int:
+    """Run one command and print its receipt. Nothing a command refuses reaches the operator as a stack trace."""
+    try:
+        code, receipt = run()
+    except Refused as refusal:
+        code = EXIT_NEEDS_HUMAN if isinstance(refusal, NeedsHuman) else EXIT_REFUSED
+        receipt = {"ok": False, "action": "refused", "changed": False, "error": refusal.code, **refusal.detail}
+    except OSError as error:
+        code, receipt = EXIT_REFUSED, {"ok": False, "action": "stopped", "error": type(error).__name__, "why": error.strerror,
+                                       "next": "run recover"}
+    if as_json:
+        print(json.dumps(receipt, sort_keys=True))
+    else:
+        shown = [f"{key}={value if isinstance(value, (str, int)) else json.dumps(value, sort_keys=True)}"
+                 for key, value in receipt.items() if key not in ("ok", "action") and value is not None]
+        print(" ".join([f"{receipt['action']}:", *shown]), file=sys.stdout if receipt["ok"] else sys.stderr)
+    return code
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     words = list(sys.argv[1:] if argv is None else argv)
     for index, word in enumerate(words):  # `--recover` and `recover` are the same request
@@ -80,18 +99,4 @@ def main(argv: Optional[List[str]] = None) -> int:
             words.insert(0, _FLAG_COMMANDS[words.pop(index)])
             break
     args = _parser().parse_args(words)
-    try:
-        code, receipt = _run(args)
-    except Refused as refusal:
-        code = EXIT_NEEDS_HUMAN if isinstance(refusal, NeedsHuman) else EXIT_REFUSED
-        receipt = {"ok": False, "action": "refused", "changed": False, "error": refusal.code, **refusal.detail}
-    except OSError as error:
-        code, receipt = EXIT_REFUSED, {"ok": False, "action": "stopped", "error": type(error).__name__, "why": error.strerror,
-                                       "next": "run recover"}
-    if getattr(args, "json", False):
-        print(json.dumps(receipt, sort_keys=True))
-    else:
-        shown = [f"{key}={value if isinstance(value, (str, int)) else json.dumps(value, sort_keys=True)}"
-                 for key, value in receipt.items() if key not in ("ok", "action") and value is not None]
-        print(" ".join([f"{receipt['action']}:", *shown]), file=sys.stdout if receipt["ok"] else sys.stderr)
-    return code
+    return answer(lambda: _run(args), getattr(args, "json", False))

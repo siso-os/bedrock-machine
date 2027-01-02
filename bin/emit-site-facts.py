@@ -133,23 +133,25 @@ def _test_parity(root: Path) -> dict[str, Any]:
 
 
 def _planted_counts(root: Path) -> dict[str, int]:
-    """Count planted receiver, PostgreSQL and enrolment bugs directly from tests/test_planted_bugs.py AST."""
+    """Count planted receiver, PostgreSQL, enrolment and agency bugs directly from tests/test_planted_bugs.py AST."""
     tree = ast.parse((root / "tests/test_planted_bugs.py").read_text(encoding="utf-8"))
     found: dict[str, int] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             target = node.targets[0].id
-            if target in ("BUGS", "ENROLL_BUGS", "PG_BUGS") and isinstance(node.value, (ast.Tuple, ast.List)):
+            if target in ("BUGS", "ENROLL_BUGS", "PG_BUGS", "AGENCY_BUGS") and isinstance(node.value, (ast.Tuple, ast.List)):
                 found[target] = len(node.value.elts)
     if "BUGS" not in found:
         raise SystemExit("no BUGS in tests/test_planted_bugs.py")
     receiver = found["BUGS"]
     enroll = found.get("ENROLL_BUGS", 0)
+    agency = found.get("AGENCY_BUGS", 0)
     return {
         "plantedReceiverBugs": receiver,
         "plantedEnrollBugs": enroll,
         "plantedPostgresBugs": found["PG_BUGS"],
-        "plantedBugs": receiver + enroll + found["PG_BUGS"],
+        "plantedAgencyBugs": agency,
+        "plantedBugs": receiver + enroll + found["PG_BUGS"] + agency,
     }
 
 
@@ -521,7 +523,7 @@ def _capabilities(root: Path) -> list[dict]:
     commands = {path.name: path for path in _commands(root)}
     # Two more commands ship as Python modules, without bin wrappers.
     for module in (root / "core/disk_os").glob("*/cli.py"):
-        if module.parent.name != "release_receiver":
+        if module.parent.name not in ("agency", "release_receiver"):  # counted as bin/agency and bin/siso-release-receive
             commands[module.parent.name] = module
 
     def _kind(name: str) -> str:

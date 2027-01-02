@@ -73,10 +73,10 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 <!-- frontdoor-counts:start -->
 | Guarantee / Inventory | Live Measured Result | Contract / Bar | Machine-Readable Receipt |
 |---|---|---|---|
-| Automated Python test suite (Linux + macOS CI parity) | **1204** tests across **93** files (**1154** shared · **25** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
+| Automated Python test suite (Linux + macOS CI parity) | **1247** tests across **94** files (**1197** shared · **25** Linux-only · **25** macOS-only) | `0` failed, `0` skipped (any skip fails CI) | [`site-facts.json`](site-facts.json) |
 | Native helpers & Rust workspace crates | **2** Rust crates ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), [`siso-uptime-agent`](core/native/uptime-agent/Cargo.toml), **91** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![forbid(unsafe_code)]` | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
-| Planted safety-bug proof (`test_planted_bugs.py`) | **28 / 28** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
-| Shipped surface & kernel boundary fence | **18** `bin/` commands + **4** core module CLIs (**22** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
+| Planted safety-bug proof (`test_planted_bugs.py`) | **39 / 39** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL · **11** agency client) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
+| Shipped surface & kernel boundary fence | **19** `bin/` commands + **4** core module CLIs (**23** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
 | Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.49.0** (`9ab40642233c`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
 | Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`8.94 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
@@ -105,11 +105,11 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 <!-- frontdoor-counts:start:architecture -->
 | Folder | Role | Allowed Dependencies |
 |---|---|---|
-| [`core/`](core/disk_os) | **108** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **2** Rust crates (`core/native`) | None (Python stdlib / Rust `std` only) |
+| [`core/`](core/disk_os) | **114** Python modules (`core/disk_os`, Ed25519 release receiver, PostgreSQL recovery & ERP switch), **2** optional C11 helpers & **2** Rust crates (`core/native`) | None (Python stdlib / Rust `std` only) |
 | [`ops/`](ops) | **8** single-purpose host tools (`client_enroll.py`, `client_health.py`, `turn_scheduler.py`, `cpu_pool.py`, `vm_admit.py`, `can-move`, `timeout`) | `core/` |
-| [`bin/`](bin) | **18** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
-| [`tests/`](tests) | **1204** Python tests across **93** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **28** planted-bug proofs | `core/`, `ops/`, `bin/` |
-| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
+| [`bin/`](bin) | **19** CLI entrypoints + [`check-repo.py`](bin/check-repo.py) & deterministic [`emit-site-facts.py`](bin/emit-site-facts.py) | `core/`, `ops/` |
+| [`tests/`](tests) | **1247** Python tests across **94** files, boundary gates, OS parity markers ([`only_on.py`](tests/only_on.py)), **39** planted-bug proofs | `core/`, `ops/`, `bin/` |
+| [`docs/`](docs) | [Architecture](docs/ARCHITECTURE.md), [Release Receiver](docs/RELEASE-RECEIVER.md), [Agency client](docs/AGENCY.md), [PostgreSQL](docs/POSTGRESQL.md), [ADR 0001](docs/decisions/0001-bedrock-machine-kernel.md), timing receipts | None |
 | [`_archive/`](_archive/README.md) | Retired code | Forbidden — nothing may import it |
 <!-- frontdoor-counts:end:architecture -->
 
@@ -119,6 +119,7 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 |---|---|
 | `bin/siso-disk` | Pressure probe, fail-closed L0–L4 policy cleanup (`--apply` required to delete), L1.5 dry-run hibernation, 24h quarantine & instant `undo` |
 | `bin/siso-release-receive` | Fetches Ed25519-signed releases (no inbound shell), backs up SQLite + library, migrates a copy, flips atomically, halts with `OUTBOUND_PAUSED.json` on ambiguity |
+| `bin/agency` | One signed Agency OS release for every client: opens ring by ring, stops itself on faults, rehearses the migration before anything stops, keeps `own/` apart from the core, one-command `rollback`, private fault reports ([guide](docs/AGENCY.md)) |
 | [PostgreSQL commands](docs/POSTGRESQL.md) | Prove logical restore and physical WAL replay on disposable clusters, then supervise code-only switches with a fenced writer epoch |
 | `bin/siso-client-enroll` | Signed A/B release supervisor for stateless host tools; burns sequence numbers monotonically across auto-rollback, `PENDING` recovery, and manual rollback |
 | `bin/siso-client-health` | Emits strictly 5 whole numbers (`disk_free_mib`, `disk_total_mib`, `cpu_percent`, `services_healthy`, `services_failed`) — zero hostnames, paths, or logs |
@@ -127,6 +128,22 @@ Enforced on every commit by [`layers.json`](layers.json) and [`tests/test_bounda
 | `bin/siso-uptime-agent` | Read-only watchdog: kernel pressure, out-of-memory kills, local HTTP and socket probes; prints scrubbed `siso-machine/incident-packet@1` lines ([guide](docs/UPTIME-AGENT.md)) |
 | `bin/siso-vm-admit` | Admits a Lima VM only when host memory headroom fits |
 | `bin/can-move` / `bin/timeout` | Guards git worktree moves from breaking linked clones; portable GNU `timeout` for macOS |
+
+### Deliver Agency OS to a Client
+
+A client repository is an `agency.json`, `own/` and `brand/`. Every client runs the same signed core; its own code is mounted beside it.
+
+```bash
+export SISO_RELEASE_ROOT=/srv/agency
+bin/agency init        # once: trust the key in agency.json, mount own/ and brand/
+bin/agency upgrade     # from a timer: installs when this client's ring is open
+bin/agency rollback    # back to the release before
+bin/agency report      # show, word for word, the fault report that --send would send
+```
+
+The next ring opens only after the one before was open long enough, sent enough good reports and stayed under the fault limit. A report holds eight
+fixed fields. Anything that looks like a person, an address, SQL or plain words is refused whole. [docs/AGENCY.md](docs/AGENCY.md) has
+`agency.json`, the rollout record and how to publish.
 
 ### Schedule Foreground Jobs
 
