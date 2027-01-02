@@ -344,7 +344,7 @@ export function collectCounts(root = DEFAULT_ROOT) {
         .filter(
           (e) =>
             e.isDirectory() &&
-            e.name !== 'release_receiver' &&
+            !['agency', 'release_receiver'].includes(e.name) && // counted as bin/agency and bin/siso-release-receive
             existsSync(join(diskOsDir, e.name, 'cli.py')),
         )
         .map((e) => e.name)

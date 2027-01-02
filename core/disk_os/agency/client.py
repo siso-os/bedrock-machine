@@ -112,6 +112,7 @@ class AgencyReceiver(Receiver):
                     continue
                 target, partial = bundles / mounts[kind], bundles / f".partial-{kind}"
                 if target.exists() and self._bundle_name(kind, library.scan(target)) != target.name:
+                    target.chmod(0o755)  # macOS moves no folder it may not write to
                     self.disk.rename(target, bundles / f"damaged-{self.now().strftime('%Y%m%dT%H%M%SZ')}-{target.name}")
                 if not target.exists():
                     library.mirror(source, partial, tree, self.disk)

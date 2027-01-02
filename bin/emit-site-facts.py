@@ -523,7 +523,7 @@ def _capabilities(root: Path) -> list[dict]:
     commands = {path.name: path for path in _commands(root)}
     # Two more commands ship as Python modules, without bin wrappers.
     for module in (root / "core/disk_os").glob("*/cli.py"):
-        if module.parent.name != "release_receiver":
+        if module.parent.name not in ("agency", "release_receiver"):  # counted as bin/agency and bin/siso-release-receive
             commands[module.parent.name] = module
 
     def _kind(name: str) -> str:

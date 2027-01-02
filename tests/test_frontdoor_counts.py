@@ -78,6 +78,7 @@ class FrontdoorCountsLiveTests(unittest.TestCase):
         self.assertEqual(live["plantedFaults"]["receiver"], site_facts["counts"]["plantedReceiverBugs"])
         self.assertEqual(live["plantedFaults"]["enroll"], site_facts["counts"]["plantedEnrollBugs"])
         self.assertEqual(live["plantedFaults"]["postgres"], site_facts["counts"]["plantedPostgresBugs"])
+        self.assertEqual(live["plantedFaults"]["agency"], site_facts["counts"]["plantedAgencyBugs"])
 
         self.assertEqual(live["commands"]["bin"], site_facts["counts"]["commands"])
         self.assertEqual(live["commands"]["totalCapabilities"], ecosystem["inspection"]["counts"]["capabilities"])
