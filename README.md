@@ -77,7 +77,7 @@ Every count below is computed live from disk by [`.github/frontdoor-counts.mjs`]
 | Native helpers & Rust workspace crates | **2** Rust crates ([`siso-log-scrub`](core/native/log-scrub/Cargo.toml), [`siso-uptime-agent`](core/native/uptime-agent/Cargo.toml), **91** `#[test]` cases) + **2** optional C11 helpers | Zero external crate deps; `#![forbid(unsafe_code)]` | [`tests/test_rust_tools.py`](tests/test_rust_tools.py) |
 | Planted safety-bug proof (`test_planted_bugs.py`) | **39 / 39** mutants caught (**11** release-receiver · **3** client-enroll · **14** PostgreSQL · **11** agency client) | Every mutant fails its test; clean code passes | [`tests/test_planted_bugs.py`](tests/test_planted_bugs.py) |
 | Shipped surface & kernel boundary fence | **19** `bin/` commands + **4** core module CLIs (**23** capabilities) · **0** runtime deps · **0** coding-agent refs | Python 3.11+ stdlib only; **6**-layer [`layers.json`](layers.json) holds | [`tests/test_boundary.py`](tests/test_boundary.py) |
-| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.51.2** (`7dd13bd80480`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
+| Proof, gate & inspection scripts (3-clock CI) | **4** gate/emitter scripts · **3** clocks (`edit` · `pr` · `trunk`) · **5** pinned upstream sources | Zero-drift Bedrock **v3.51.3** (`653959280f5f`, **3** pin consumers, `max_drift: 0`) | [`bedrock-ci.json`](bedrock-ci.json) · [`wiring-gate.config.json`](wiring-gate.config.json) |
 | Power-cut crash recovery & outbound hold | Cut off at every disk write (`CutDisk` fault injection); restores or halts with `OUTBOUND_PAUSED.json` | Never overwrites post-flip writes; never double-sends | [`docs/RELEASE-RECEIVER.md`](docs/RELEASE-RECEIVER.md) |
 | Sandbox timings (disposable tempdir, no host edits) | **4** sandbox benchmarks (`8.94 ms` quarantine undo on `linux/aarch64` / Python 3.14) | Reproducible via `bin/emit-site-facts.py --measure-timings` | [`docs/receipts/machine-timings.json`](docs/receipts/machine-timings.json) |
 <!-- frontdoor-counts:end -->
@@ -201,7 +201,7 @@ so use `KillMode=process` under systemd, as [siso-uptime-agent.service](ops/syst
 ## Run the Tests
 
 <!-- frontdoor-counts:start:bedrock-pin -->
-For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.51.2](https://github.com/siso-os/siso-ecosystem/tree/v3.51.2) (`7dd13bd80480`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
+For the [Bedrock CI contract](bedrock-ci.json) (**3** clocks: `edit`, `pr`, `trunk`; **3** zero-drift pin consumers in [`wiring-gate.config.json`](wiring-gate.config.json)), check out [Bedrock v3.51.3](https://github.com/siso-os/siso-ecosystem/tree/v3.51.3) (`653959280f5f`) at `../bedrock` and use Node 22.18+. Keep the compile cache outside the 6 repository folders.
 <!-- frontdoor-counts:end:bedrock-pin -->
 
 ```bash
