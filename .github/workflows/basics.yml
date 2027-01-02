@@ -10,12 +10,12 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   basics:
-    uses: siso-os/siso-ecosystem/.github/workflows/basics.yml@7dd13bd8048068d2c66e80dca6a8a2853bc37529 # v3.51.2
+    uses: siso-os/siso-ecosystem/.github/workflows/basics.yml@653959280f5f5dfb337e0093ae900f96ca97155a # v3.51.3
     with:
       runs-on: ubuntu-24.04
   siso-wiring-gate:
-    uses: siso-os/siso-ecosystem/.github/workflows/ci-fast.yml@7dd13bd8048068d2c66e80dca6a8a2853bc37529 # v3.51.2
+    uses: siso-os/siso-ecosystem/.github/workflows/ci-fast.yml@653959280f5f5dfb337e0093ae900f96ca97155a # v3.51.3
     with:
       runs-on: ubuntu-24.04
-      ref: 7dd13bd8048068d2c66e80dca6a8a2853bc37529 # v3.51.2
+      ref: 653959280f5f5dfb337e0093ae900f96ca97155a # v3.51.3
       clock: ${{ github.event_name == 'push' && 'trunk' || 'pr' }}
